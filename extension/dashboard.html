@@ -14,9 +14,15 @@
   </header>
 
   <div id="helperHelp" class="banner hidden">
-    <b>The Crate helper isn't running.</b> Downloads happen in the helper on your PC, so it keeps going after you close this tab.
-    In the <code>helper</code> folder, run <code>setup.bat</code> once, then <code>start-hidden.vbs</code>
-    (or <code>add-to-startup.bat</code> to start it automatically when you sign in).
+    <div id="helperOff" class="hidden">
+      <b>The Crate helper is off.</b> It does the downloading on your PC, so it keeps going after you close this tab.
+      <button class="btn primary small" id="startHelper">Start helper</button>
+    </div>
+    <div id="helperSetup" class="hidden">
+      <b>One-time setup needed.</b> Open the <code>helper</code> folder that came with Crate and double-click <code>setup.bat</code>.
+      It installs what's needed and lets this page start the helper for you from now on. Then reload this page.
+    </div>
+    <div id="helperStarting" class="hidden"><b>Starting the helper…</b></div>
   </div>
   <div id="envWarn" class="banner warn hidden"></div>
 
@@ -102,6 +108,11 @@
           </select>
         </label>
         <label class="check"><input id="saveSongCovers" type="checkbox" /> Also save each song's cover as a full-size .jpg</label>
+      </div>
+      <div class="row helper-row">
+        <label class="check"><input id="startupToggle" type="checkbox" /> Start the helper when I sign in to Windows</label>
+        <button class="btn ghost small" id="updateTools" title="YouTube changes often; this updates yt-dlp">Update YouTube downloader</button>
+        <button class="btn ghost small" id="stopHelper">Stop helper</button>
       </div>
       <div class="row end">
         <span id="selSummary" class="muted">Nothing selected</span>

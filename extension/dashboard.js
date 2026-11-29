@@ -51,8 +51,67 @@ async function pollStatus() {
     $("#helperPill").textContent = "Helper not running";
     $("#helperPill").className = "pill off";
     $("#helperHelp").classList.remove("hidden");
+    showHelperBanner();
   }
   updateStartButton();
+}
+
+// ------------------------------------------------- launcher (native host) ---
+// After setup.bat has run once, Chrome is allowed to start the helper for us.
+const HOST = "com.crate.helper";
+function launcher(cmd, extra = {}) {
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendNativeMessage(HOST, { cmd, ...extra }, (res) => {
+        if (chrome.runtime.lastError) resolve({ ok: false, missing: true, error: chrome.runtime.lastError.message });
+        else resolve(res || { ok: false, error: "No answer from launcher" });
+      });
+    } catch (e) { resolve({ ok: false, missing: true, error: e.message }); }
+  });
+}
+
+state.launcher = null; // null = unknown, true = installed, false = needs setup.bat
+state.starting = false;
+function showHelperBanner() {
+  $("#helperOff").classList.toggle("hidden", state.starting || state.launcher !== true);
+  $("#helperSetup").classList.toggle("hidden", state.starting || state.launcher !== false);
+  $("#helperStarting").classList.toggle("hidden", !state.starting);
+}
+
+async function startHelper() {
+  state.starting = true;
+  showHelperBanner();
+  const r = await launcher("start");
+  state.starting = false;
+  if (r.missing) state.launcher = false;
+  else if (!r.ok) alert(r.error);
+  await pollStatus();
+  showHelperBanner();
+}
+$("#startHelper").addEventListener("click", startHelper);
+
+$("#stopHelper").addEventListener("click", async () => {
+  if (!confirm("Stop the helper? Downloads pause until it's started again.")) return;
+  try { await helper("/shutdown", {}); } catch {}
+  setTimeout(pollStatus, 1200);
+});
+$("#updateTools").addEventListener("click", async () => {
+  const r = await launcher("update");
+  if (r.missing) return alert("Run setup.bat once first.");
+  alert(r.ok ? "Updating in the background (about a minute). Restart the helper afterwards: Stop helper, then Start helper." : r.error);
+});
+$("#startupToggle").addEventListener("change", async (e) => {
+  const r = await launcher("startup", { enabled: e.target.checked });
+  if (!r.ok) { e.target.checked = !e.target.checked; alert(r.missing ? "Run setup.bat once first." : r.error); }
+});
+
+async function initLauncher() {
+  const r = await launcher("ping");
+  state.launcher = !r.missing;
+  $("#startupToggle").checked = !!r.startup;
+  $("#startupToggle").disabled = $("#updateTools").disabled = !state.launcher;
+  showHelperBanner();
+  if (state.launcher && !r.running) startHelper(); // open the dashboard = helper starts
 }
 
 // --------------------------------------------------------------- settings ---
@@ -461,6 +520,7 @@ $("#issues").addEventListener("click", async (e) => {
 
 // ------------------------------------------------------------------- boot ---
 (async () => {
+  await initLauncher();
   await pollStatus();
   setInterval(pollStatus, 5000);
   setInterval(pollJob, 1500);

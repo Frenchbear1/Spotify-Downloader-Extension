@@ -2,20 +2,43 @@
   "manifest_version": 3,
   "name": "Crate — Spotify to MP3",
   "short_name": "Crate",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "Pull your Spotify library (folders, playlists, order, covers) and build a matching MP3 library from YouTube.",
   "action": {
     "default_title": "Open Crate",
-    "default_icon": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" }
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png",
+      "128": "icons/128.png"
+    }
   },
-  "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
-  "background": { "service_worker": "background.js", "type": "module" },
-  "permissions": ["storage", "unlimitedStorage", "cookies", "webRequest", "alarms", "notifications", "tabs"],
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "permissions": [
+    "storage",
+    "unlimitedStorage",
+    "cookies",
+    "webRequest",
+    "alarms",
+    "notifications",
+    "tabs",
+    "nativeMessaging"
+  ],
   "host_permissions": [
     "https://*.spotify.com/*",
     "https://*.scdn.co/*",
     "https://*.spotifycdn.com/*",
     "https://*.youtube.com/*",
     "http://127.0.0.1:8765/*"
-  ]
+  ],
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAq8HicN5uy7YK6XhOFKKOePu8MRwu23HA0sg1bliGXvI63uKgvJ+/x+2sY5sH5SYa65y6r0gH+a1mLTrP0JVLoOV9RyGwVKTRDCsmucPg49oOnEVrJCqd8EUkXyrKoyIyIlwxE2wc8Wxb55Qh6aV8K/KOSkHiMWK/46ep8mLx0WYEGSdiQWA9czmcmBZhzh1PCev/cDOpr9feLpbMTxclhzsEQ53RpRzgIePW8kKhEK9DeNEf17SzjJ3vRybQbayV1oqqB7fdT04IzyLFnJ1rck07+1w542tvixy/KN8uQ3xgl0yy3+mSAU8EAjhoNWDDerpUh02Pe3Dha/ZB8aw1IQIDAQAB"
 }

@@ -1,3 +1,5 @@
 __pycache__/
 *.pyc
 .DS_Store
+crate_host.bat
+com.crate.helper.json

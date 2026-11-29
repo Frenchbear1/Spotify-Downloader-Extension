@@ -933,6 +933,12 @@ class Handler(BaseHTTPRequestHandler):
                 JOB.save(force=True)
             return self._send(200, JOB.summary())
 
+        if path == "/shutdown":
+            JOB.save(force=True)
+            self._send(200, {"ok": True})
+            threading.Timer(0.5, lambda: os._exit(0)).start()
+            return
+
         if path == "/open-folder":
             target = Path(CONFIG["outputDir"])
             mkdirs(target)

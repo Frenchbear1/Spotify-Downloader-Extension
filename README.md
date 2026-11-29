@@ -15,20 +15,17 @@ It has two parts:
 
 ## Setup (one time)
 
-### 1. Helper
-1. Unzip Crate somewhere permanent, for example `Documents\Crate`.
-2. Open the `helper` folder and double-click **`setup.bat`**. It installs Python (if needed), ffmpeg, Deno (yt-dlp needs it for YouTube) and the Python packages.
-   - If it says Python was just installed, close the window and run `setup.bat` again.
-3. Start the helper:
-   - **`start-hidden.vbs`**: runs in the background with no window.
-   - **`start.bat`**: runs with a window so you can watch the log.
-   - **`add-to-startup.bat`**: starts the helper automatically every time you sign in to Windows.
-   - **`stop.bat`**: stops a background helper.
+1. **Load the extension:** open `chrome://extensions`, turn on **Developer mode** (top right), click **Load unpacked**, and pick the `extension` folder. Pin Crate.
+2. **Run `helper\setup.bat` once (double-click it).** It installs Python (if needed), ffmpeg, Deno and the Python packages, and gives the Crate extension permission to start the helper. It also starts the helper.
 
-### 2. Extension
-1. Open `chrome://extensions` and turn on **Developer mode** (top right).
-2. Click **Load unpacked** and pick the `extension` folder.
-3. Pin Crate and click its icon to open the dashboard.
+That's it. You never need to open the `.bat` or `.vbs` files again:
+- Opening the Crate dashboard starts the helper automatically. There's also a **Start helper** button if it's ever off.
+- In **Options**, you can turn on **Start the helper when I sign in to Windows**, use **Update YouTube downloader** if downloads start failing, and **Stop helper**.
+
+> Why the one double-click? Chrome doesn't let extensions run programs on your PC until a program on the PC gives that permission. `setup.bat` does that once.
+> If you move the Crate folder, run `setup.bat` again.
+
+Extra files in `helper\` for troubleshooting: `start.bat` runs the helper with a visible log window, and `stop.bat` stops it.
 
 ---
 
@@ -82,10 +79,10 @@ For each song Crate searches YouTube Music by **ISRC** (the exact official recor
 Songs that already downloaded are reused, so you can stop and restart, or run new playlists later, without downloading them again.
 
 ## Troubleshooting
-- **"Helper not running":** start `start-hidden.vbs`. The helper listens on `127.0.0.1:8765` and only accepts commands from the extension.
+- **"Helper not running":** click **Start helper** on the dashboard. If it doesn't start, run `helper\start.bat` to see the error. The helper listens on `127.0.0.1:8765` and only accepts commands from the extension.
 - **Spotify won't connect:** open open.spotify.com in Chrome, make sure you're logged in, and click *Use Chrome sign-in* again.
 - **"Couldn't read your playlist folders":** Spotify changed its private endpoint. Your playlists still download; they just won't be sorted into folders.
-- **Lots of YouTube failures:** run `setup.bat` again to update yt-dlp (YouTube changes often), then *Retry failed*.
+- **Lots of YouTube failures:** click **Update YouTube downloader** (YouTube changes often), restart the helper, then *Retry failed*.
 - **Log file:** `%APPDATA%\Crate\helper.log`.
 
 > Note: downloading from YouTube is against YouTube's terms of service. Crate is meant for your own personal library.
