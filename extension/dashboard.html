@@ -81,6 +81,17 @@
     <!-- 3. Options -->
     <section class="card">
       <h2><span class="step">3</span> Options</h2>
+      <h3>What to pull</h3>
+      <div class="pulls">
+        <label class="pull"><input type="checkbox" id="downloadMp3" /><div><b>Songs (MP3)</b><small>Finds each song on YouTube and downloads it. Turn off for info only — much faster, nothing from YouTube.</small></div></label>
+        <label class="pull"><input type="checkbox" id="saveSongCovers" /><div><b>Song covers</b><small>Full-size album art for every song (up to ~2000 px), saved as .jpg</small></div></label>
+        <label class="pull"><input type="checkbox" id="savePlaylistCovers" /><div><b>Playlist covers</b><small>Each playlist's cover, full size</small></div></label>
+        <label class="pull locked"><input type="checkbox" checked disabled /><div><b>Song info &amp; order</b><small>Always included: titles, artists, albums, lengths, dates added, and the exact order of every playlist, Liked Songs and album</small></div></label>
+      </div>
+      <h3>Send to Da Barre</h3>
+      <label class="pull dabarre"><input type="checkbox" id="daBarre" /><div><b>Also send everything to Da Barre</b>
+        <small>When a run finishes, Crate drops a <code>Crate for Da Barre</code> file in your Downloads. In Da Barre, open <b>Import from Spotify</b> and it shows up there by itself — same playlists, same song order, Liked Songs and dates added. If you pulled MP3s, add Crate's save folder as a music folder in Da Barre first so it can match the songs.</small></div></label>
+      <h3>Files</h3>
       <div class="grid">
         <label>Save to folder<input id="outDir" type="text" spellcheck="false" /></label>
         <label>MP3 quality
@@ -104,12 +115,11 @@
         </label>
         <label>Cover inside each MP3
           <select id="embedSize">
-            <option value="1000">1000px (recommended)</option>
-            <option value="0">Full size (bigger files)</option>
-            <option value="600">600px (smallest)</option>
+            <option value="1400">1400px (sharp full screen, recommended)</option>
+            <option value="1000">1000px (smaller files)</option>
+            <option value="0">Full size (biggest files)</option>
           </select>
         </label>
-        <label class="check"><input id="saveSongCovers" type="checkbox" /> Also save each song's cover as a full-size .jpg</label>
       </div>
       <div class="row helper-row">
         <label class="check"><input id="startupToggle" type="checkbox" /> Start the helper when I sign in to Windows</label>

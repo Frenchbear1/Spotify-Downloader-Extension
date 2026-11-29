@@ -22,7 +22,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.5.0"
 PORT = int(os.environ.get("CRATE_PORT", "8765"))
 IS_WIN = os.name == "nt"
 
@@ -83,7 +83,10 @@ DEFAULT_CONFIG = {
     "ffmpegPath": "",
     "parallel": "auto",        # "auto" (based on your CPU) or 1-6 songs at once
     "coverSize": "max",        # "max" = Spotify's original artwork (often 1400-2000px), "640" = standard
-    "embedSize": 1000,         # cover size built into each MP3 (keeps files small; saved .jpg stays full size)
+    "embedSize": 1400,         # cover size built into each MP3 (sharp even full screen in Da Barre; saved .jpg stays full size)
+    "downloadMp3": True,       # False = "info only": song info, order and covers, no YouTube downloads
+    "savePlaylistCovers": True,
+    "daBarre": False,          # also send the result to Da Barre (Exportify-style zip in Downloads + crate-library.json)
 }
 
 MAX_PARALLEL = 6
@@ -643,6 +646,8 @@ class Worker(threading.Thread):
         for c in list(JOB.collections):
             d = JOB.collection_dir(c)
             mkdirs(d)
+            if not CONFIG.get("savePlaylistCovers", True):
+                continue
             url = c.get("coverUrl") or (LIKED_COVER if c["type"] == "liked" else None)
             img = fetch_cover(url, art_dir) if url else None
             if img:
@@ -655,6 +660,16 @@ class Worker(threading.Thread):
         mkdirs(lib)
         mp3 = lib / f"{safe_name(tid)}.mp3"
         try:
+            # "Info only": no YouTube, just the song's info, its place in each playlist, and its cover
+            if not CONFIG.get("downloadMp3", True) and not t.get("forceRedownload"):
+                with JOB.lock:
+                    JOB.active[tid] = {"id": tid, "label": label, "stage": "Saving info", "progress": 50}
+                if CONFIG.get("saveSongCovers", True) and t.get("albumImage"):
+                    fetch_cover(t["albumImage"], lib / "_art")
+                t["state"] = "done"
+                t["error"] = None
+                self.link_everywhere(tid)
+                return
             # Already downloaded in an earlier run? Re-use it.
             if exists(mp3) and t.get("match") and not t.get("forceRedownload"):
                 t["state"] = "done"
@@ -729,7 +744,8 @@ class Worker(threading.Thread):
                 d = JOB.collection_dir(c)
                 mkdirs(d)
                 name = JOB.track_filename(c, ref)
-                place_file(src, d / f"{name}.mp3", mode)
+                if exists(src):
+                    place_file(src, d / f"{name}.mp3", mode)
                 if CONFIG.get("saveSongCovers", True) and t.get("albumImage"):
                     img = fetch_cover(t["albumImage"], JOB.lib_dir() / "_art")
                     if img:
@@ -737,51 +753,157 @@ class Worker(threading.Thread):
                         place_file(img, d / "covers" / f"{name}.jpg", mode)
 
     def finish_collections(self):
-        """Write the ordered .m3u8 playlist, playlist.json and the library index."""
-        index = []
+        """
+        Write, for every playlist/album: an ordered .m3u8, playlist.json (full song info in order),
+        and at the top of the output folder library.json (index) + crate-library.json (everything,
+        with folders, order, cover paths). Optionally hands the result to Da Barre.
+        """
+        out = JOB.out_dir()
+        index, full = [], []
         for c in JOB.collections:
             d = JOB.collection_dir(c)
             mkdirs(d)
+            rel_dir = os.path.relpath(str(d), str(out)).replace("\\", "/")
             entries, manifest = [], []
             for ref in sorted(c["tracks"], key=lambda r: r["position"]):
                 t = JOB.tracks.get(ref["id"], {})
                 name = JOB.track_filename(c, ref)
-                done = t.get("state") == "done"
+                has_mp3 = exists(d / f"{name}.mp3")
+                has_cover = exists(d / "covers" / f"{name}.jpg")
                 manifest.append({
-                    "position": ref["position"], "file": f"{name}.mp3" if done else None,
-                    "cover": f"covers/{name}.jpg" if done and CONFIG.get("saveSongCovers", True) else None,
+                    "position": ref["position"],
                     "title": t.get("name"), "artists": t.get("artists"), "album": t.get("album"),
-                    "durationMs": t.get("durationMs"), "spotifyUri": t.get("uri"), "isrc": t.get("isrc"),
+                    "albumArtist": t.get("albumArtist"), "durationMs": t.get("durationMs"),
+                    "trackNumber": t.get("trackNumber"), "discNumber": t.get("discNumber"),
+                    "releaseDate": t.get("releaseDate"), "explicit": t.get("explicit"),
+                    "isrc": t.get("isrc"), "spotifyUri": t.get("uri"), "addedAt": t.get("addedAt"),
+                    "isLocal": t.get("isLocal"),
+                    "file": f"{name}.mp3" if has_mp3 else None,
+                    "cover": f"covers/{name}.jpg" if has_cover else None,
+                    "coverUrl": _hires(t["albumImage"]) if t.get("albumImage") else None,
                     "status": t.get("state"), "error": t.get("error"),
                     "youtube": (t.get("match") or {}).get("url"),
                     "matchScore": (t.get("match") or {}).get("score"),
                 })
-                if done:
+                if has_mp3:
                     secs = int((t.get("durationMs") or 0) / 1000) or -1
                     entries.append(f"#EXTINF:{secs},{', '.join(t.get('artists') or [])} - {t.get('name')}\n{name}.mp3")
-            if CONFIG.get("writeM3U", True):
+            if CONFIG.get("writeM3U", True) and entries:
                 with open(lp(d / f"{safe_name(c['name'], 90)}.m3u8"), "w", encoding="utf-8") as f:
                     f.write("#EXTM3U\n#PLAYLIST:" + c["name"] + "\n" + "\n".join(entries) + "\n")
-            info = {k: c.get(k) for k in ("name", "type", "folderPath", "description", "owner",
+            info = {k: c.get(k) for k in ("key", "name", "type", "folderPath", "description", "owner",
                                           "spotifyUrl", "coverUrl", "totalInSpotify")}
             info["cover"] = "cover.jpg" if exists(d / "cover.jpg") else None
             info["tracks"] = manifest
             with open(lp(d / "playlist.json"), "w", encoding="utf-8") as f:
                 json.dump(info, f, indent=2, ensure_ascii=False)
             index.append({"name": c["name"], "type": c["type"], "folderPath": c["folderPath"],
-                          "path": os.path.relpath(str(d), str(JOB.out_dir())),
-                          "tracks": len(c["tracks"])})
-        # Merge with an existing index so separate runs build one library map
-        idx_path = JOB.out_dir() / "library.json"
+                          "path": rel_dir, "tracks": len(c["tracks"])})
+            # same info with paths relative to the top folder, for apps like Da Barre
+            fi = dict(info, path=rel_dir, cover=f"{rel_dir}/cover.jpg" if info["cover"] else None,
+                      tracks=[dict(m, file=f"{rel_dir}/{m['file']}" if m["file"] else None,
+                                   cover=f"{rel_dir}/{m['cover']}" if m["cover"] else None) for m in manifest])
+            full.append(fi)
+
+        # Merge with earlier runs so separate runs build one library map
+        def merge(path, new_items, key):
+            try:
+                old = json.loads(Path(path).read_text("utf-8")).get("collections", [])
+            except Exception:
+                old = []
+            keys = {key(i) for i in new_items}
+            return [o for o in old if key(o) not in keys] + new_items
+
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        idx = merge(out / "library.json", index, lambda i: (i.get("type"), i.get("path")))
+        with open(lp(out / "library.json"), "w", encoding="utf-8") as f:
+            json.dump({"generatedBy": f"Crate {VERSION}", "updated": stamp, "collections": idx}, f, indent=2, ensure_ascii=False)
+        lib_path = out / "crate-library.json"
+        coll = merge(lib_path, full, lambda i: i.get("key") or (i.get("type"), i.get("path")))
+        crate_lib = {
+            "format": "crate-library", "version": 1, "generatedBy": f"Crate {VERSION}", "updated": stamp,
+            "root": str(out), "includes": {"mp3": bool(CONFIG.get("downloadMp3", True)),
+                                           "songCovers": bool(CONFIG.get("saveSongCovers", True)),
+                                           "playlistCovers": bool(CONFIG.get("savePlaylistCovers", True))},
+            "collections": coll,
+        }
+        with open(lp(lib_path), "w", encoding="utf-8") as f:
+            json.dump(crate_lib, f, indent=2, ensure_ascii=False)
+        if CONFIG.get("daBarre"):
+            try:
+                send_to_dabarre(crate_lib, lib_path)
+            except Exception as e:
+                JOB.event(f"Couldn't send to Da Barre: {e}")
+
+
+# ------------------------------------------------------------- Da Barre ----
+EXPORTIFY_COLS = ["Track URI", "Track Name", "Artist Name(s)", "Album Name", "Album Artist Name(s)",
+                  "Album Release Date", "Album Image URL", "Disc Number", "Track Number",
+                  "Track Duration (ms)", "Explicit", "ISRC", "Added At"]
+
+
+def downloads_dir():
+    if IS_WIN:
         try:
-            old = json.loads(Path(idx_path).read_text("utf-8")).get("collections", [])
+            import ctypes
+            from ctypes import wintypes
+            class GUID(ctypes.Structure):
+                _fields_ = [("a", wintypes.DWORD), ("b", wintypes.WORD), ("c", wintypes.WORD), ("d", ctypes.c_ubyte * 8)]
+            g = GUID(0x374DE290, 0x123F, 0x4565, (ctypes.c_ubyte * 8)(0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B))
+            ptr = ctypes.c_wchar_p()
+            if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(g), 0, None, ctypes.byref(ptr)) == 0:
+                path = ptr.value
+                ctypes.windll.ole32.CoTaskMemFree(ptr)
+                return Path(path)
         except Exception:
-            old = []
-        keys = {(i["type"], i["path"]) for i in index}
-        merged = [o for o in old if (o.get("type"), o.get("path")) not in keys] + index
-        with open(lp(idx_path), "w", encoding="utf-8") as f:
-            json.dump({"generatedBy": f"Crate {VERSION}", "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
-                       "collections": merged}, f, indent=2, ensure_ascii=False)
+            pass
+    return Path.home() / "Downloads"
+
+
+def collection_csv(c):
+    import csv
+    import io
+    buf = io.StringIO()
+    w = csv.writer(buf, quoting=csv.QUOTE_ALL, lineterminator="\n")
+    w.writerow(EXPORTIFY_COLS)
+    for t in sorted(c["tracks"], key=lambda m: m["position"]):  # Spotify's order
+        w.writerow([t.get("spotifyUri") or "", t.get("title") or "", ",".join(t.get("artists") or []),
+                    t.get("album") or "", t.get("albumArtist") or "", t.get("releaseDate") or "",
+                    t.get("coverUrl") or "", t.get("discNumber") or "", t.get("trackNumber") or "",
+                    t.get("durationMs") or "", "true" if t.get("explicit") else "false",
+                    t.get("isrc") or "", t.get("addedAt") or ""])
+    return "\ufeff" + buf.getvalue()
+
+
+def send_to_dabarre(crate_lib, lib_path):
+    """
+    1. A zip of Exportify-style CSVs (one per playlist, in Spotify order) in Downloads: Da Barre's
+       "Import from Spotify" already watches Downloads and picks it up.
+    2. crate-library.json inside the zip too (folders, covers, order) for Da Barre's Crate import.
+    3. %APPDATA%\\Crate\\dabarre.json pointing at the library, so Da Barre can find Crate directly.
+    """
+    import zipfile
+    dl = downloads_dir()
+    dl.mkdir(parents=True, exist_ok=True)
+    zpath = dl / f"Crate for Da Barre - {time.strftime('%Y-%m-%d %H%M')}.zip"
+    used = set()
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+        for c in crate_lib["collections"]:
+            name = "Liked Songs" if c.get("type") == "liked" else safe_name(c.get("name"), 90)
+            folder = "/".join(safe_name(p, 60) for p in (c.get("folderPath") or []))
+            arc = f"{folder}/{name}.csv" if folder else f"{name}.csv"
+            n = 2
+            while arc.lower() in used:
+                arc = arc[:-4] + f" ({n}).csv"
+                n += 1
+            used.add(arc.lower())
+            z.writestr(arc, collection_csv(c))
+        z.writestr("crate-library.json", json.dumps(crate_lib, ensure_ascii=False))
+    link = {"app": "Crate", "version": VERSION, "updated": crate_lib["updated"], "library": str(lib_path),
+            "outputDir": crate_lib["root"], "zip": str(zpath), "includes": crate_lib["includes"]}
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    (APP_DIR / "dabarre.json").write_text(json.dumps(link, indent=2), "utf-8")
+    JOB.event(f"Sent to Da Barre: {zpath.name} (in Downloads)")
 
 
 WORKER = Worker()

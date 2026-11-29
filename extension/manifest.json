@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Crate — Spotify to MP3",
   "short_name": "Crate",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Pull your Spotify library (folders, playlists, order, covers) and build a matching MP3 library from YouTube.",
   "action": {
     "default_title": "Open Crate",

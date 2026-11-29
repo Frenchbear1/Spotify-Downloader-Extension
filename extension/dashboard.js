@@ -124,11 +124,20 @@ async function loadSettings() {
     $("#saveSongCovers").checked = !!c.saveSongCovers;
     $("#parallel").value = String(c.parallel ?? "auto");
     $("#coverSize").value = c.coverSize || "max";
-    $("#embedSize").value = String(c.embedSize ?? 1000);
+    $("#embedSize").value = String(c.embedSize ?? 1400);
+    $("#downloadMp3").checked = c.downloadMp3 !== false;
+    $("#savePlaylistCovers").checked = c.savePlaylistCovers !== false;
+    $("#daBarre").checked = !!c.daBarre;
+    syncModeUi();
     state.settingsLoaded = true;
   } catch {}
 }
-for (const id of ["outDir", "quality", "linkMode", "saveSongCovers", "parallel", "coverSize", "embedSize"]) {
+function syncModeUi() {
+  const mp3 = $("#downloadMp3").checked;
+  for (const id of ["quality", "embedSize"]) $("#" + id).disabled = !mp3;
+  $("#start").textContent = mp3 ? "Start downloading" : "Save song info";
+}
+for (const id of ["outDir", "quality", "linkMode", "saveSongCovers", "parallel", "coverSize", "embedSize", "downloadMp3", "savePlaylistCovers", "daBarre"]) {
   $("#" + id).addEventListener("change", () => helper("/settings", {
     outputDir: $("#outDir").value.trim(),
     quality: $("#quality").value,
@@ -137,7 +146,10 @@ for (const id of ["outDir", "quality", "linkMode", "saveSongCovers", "parallel",
     parallel: $("#parallel").value === "auto" ? "auto" : Number($("#parallel").value),
     coverSize: $("#coverSize").value,
     embedSize: Number($("#embedSize").value),
-  }).catch((e) => alert(e.message)));
+    downloadMp3: $("#downloadMp3").checked,
+    savePlaylistCovers: $("#savePlaylistCovers").checked,
+    daBarre: $("#daBarre").checked,
+  }).then(syncModeUi).catch((e) => alert(e.message)));
 }
 
 // ------------------------------------------------------------ connections ---
@@ -501,7 +513,7 @@ $("#start").addEventListener("click", async () => {
   } catch (e) {
     alert("Couldn't start: " + e.message);
   } finally {
-    btn.textContent = "Start downloading";
+    syncModeUi();
     updateStartButton();
   }
 });

@@ -48,7 +48,23 @@ Extra files in `helper\` for troubleshooting: `start.bat` runs the helper with a
 
 ---
 
-## What you get
+## Pick what to pull
+
+In **Options → What to pull**, turn on any mix of:
+- **Songs (MP3):** finds each song on YouTube and downloads it. Turn it off for **info only**: no YouTube, and it finishes in seconds.
+- **Song covers:** full-size album art (up to ~2000 px) as `.jpg`.
+- **Playlist covers:** each playlist's cover, full size.
+- **Song info & order:** always included. Titles, artists, albums, lengths, dates added, and the exact order of every playlist, Liked Songs and album.
+
+## Send to Da Barre
+
+Turn on **Send to Da Barre** in Options. When a run finishes, Crate drops `Crate for Da Barre - <date>.zip` in your Downloads folder. In Da Barre, open **Import from Spotify**; the file shows up under "Found in Downloads" on its own. You get the same playlists in the same order, Liked Songs (with the dates you liked them), and dates added.
+
+- Pulled MP3s too? Add Crate's save folder as a music folder in Da Barre first, so it can match the songs.
+- The zip also carries `crate-library.json`, a full map of your library: Spotify folders, playlist and song covers, and order. Da Barre can use it to rebuild your Spotify folders and playlist covers.
+- `%APPDATA%\Crate\dabarre.json` always points at the latest library, so apps can find Crate without searching.
+
+
 
 ```
 Music\Crate\
@@ -64,7 +80,8 @@ Music\Crate\
 │        └─ Road Trip\ …same layout…
 ├─ Albums\
 │  └─ The Beatles - Abbey Road\ …
-├─ library.json                       ← map of every folder/playlist Crate has made
+├─ library.json                       ← index of every folder/playlist Crate has made
+├─ crate-library.json                 ← everything: folders, order, song info, cover paths
 └─ _library\                          ← one master copy of each song (don't delete)
 ```
 

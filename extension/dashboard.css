@@ -96,3 +96,12 @@ input[type=text], input[type=search], select { background: #101114; color: var(-
 .helper-row label.check { display: flex; gap: 8px; align-items: center; }
 .helper-row input { accent-color: var(--accent); }
 #helperHelp .btn { margin-left: 10px; }
+
+.pulls { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; }
+.pull { display: flex; gap: 10px; align-items: flex-start; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; cursor: pointer; }
+.pull:hover { border-color: #3a3f46; }
+.pull input { width: 17px; height: 17px; margin-top: 2px; accent-color: var(--accent); flex: none; }
+.pull b { display: block; font-size: 13.5px; }
+.pull small { color: var(--muted); font-size: 12px; line-height: 1.4; }
+.pull.locked { opacity: .75; cursor: default; }
+.pull.dabarre { max-width: 760px; }
