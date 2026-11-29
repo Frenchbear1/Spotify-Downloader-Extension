@@ -23,7 +23,7 @@ async function record({ token, clientToken, host }) {
   if (token === lastWrite.token && now - lastWrite.at < 5000 && !clientToken && !isSpclient) return;
   lastWrite = { token, at: now };
   const { spotifyAuth = {} } = await chrome.storage.local.get("spotifyAuth");
-  const next = { ...spotifyAuth, token, capturedAt: now }; // capturedAt = last time we saw it in use
+  const next = { ...spotifyAuth, token, capturedAt: now, seenOn: host || "page" }; // capturedAt = last time we saw it in use
   if (clientToken) next.clientToken = clientToken;
   if (isSpclient) next.spclientHost = host;
   await chrome.storage.local.set({ spotifyAuth: next });

@@ -165,7 +165,12 @@ async function connectSpotify(force) {
   } catch (e) {
     state.spotifyOk = false;
     const msg = e.status === 401 ? "Spotify says you're logged out. Click \u201cOpen Spotify\u201d and log in, then try again." : e.message;
-    setConn("spotify", false, msg);
+    // Diagnostic line so we can tell which step failed
+    const { spotifyAuth: a } = await chrome.storage.local.get("spotifyAuth");
+    const seen = a?.token
+      ? `sign-in seen ${Math.round((Date.now() - a.capturedAt) / 1000)}s ago on ${a.seenOn || "?"}, ${a.clientToken ? "with" : "no"} client token`
+      : "no sign-in seen from the Spotify page";
+    setConn("spotify", false, `${msg} [Details: ${seen}${e.status ? `, check returned ${e.status}` : ""}]`);
   } finally {
     clearInterval(tick);
     connecting = false;

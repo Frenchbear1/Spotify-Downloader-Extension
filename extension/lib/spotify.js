@@ -78,7 +78,7 @@ export class Spotify {
     if (!r?.ok) throw new SpotifyError(401, r?.error || "Not signed in to Spotify");
     this.auth = r.auth;
     try {
-      this.user = await this.api("/me");
+      this.user = await this.api("/me", 0, { fast: true });
     } catch (e) {
       if (e.status === 401 && !force) return this.init(true);
       throw e;
@@ -87,7 +87,7 @@ export class Spotify {
     return this.user;
   }
 
-  async api(url, attempt = 0) {
+  async api(url, attempt = 0, opts = {}) {
     const full = url.startsWith("http") ? url : API + url;
     const headers = { Authorization: "Bearer " + this.auth.token, Accept: "application/json" };
     if (full.includes("spclient")) {
@@ -100,13 +100,17 @@ export class Spotify {
       if (attempt < 3) { await sleep(1500 * (attempt + 1)); return this.api(url, attempt + 1); }
       throw e;
     }
+    if (opts.fast && res.status === 429) {
+      const ra = Number(res.headers.get("Retry-After")) || 0;
+      throw new SpotifyError(429, `Spotify is rate-limiting this sign-in${ra ? ` (it says wait ${ra > 120 ? Math.round(ra / 60) + " min" : ra + "s"})` : ""}.`);
+    }
     if (res.status === 429 && attempt < 8) {
       const wait = Math.min(60, Number(res.headers.get("Retry-After")) || 3 * (attempt + 1));
       this.onWait?.(wait);
       await sleep(wait * 1000);
       return this.api(url, attempt + 1);
     }
-    if (res.status === 401 && attempt < 1) {
+    if (res.status === 401 && attempt < 1 && !opts.fast) {
       const r = await chrome.runtime.sendMessage({ type: "ensureSpotifyAuth", force: true });
       if (r?.ok) { this.auth = r.auth; return this.api(url, attempt + 1); }
     }
