@@ -42,6 +42,81 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
   ["requestHeaders", "extraHeaders"]
 );
 
+// ---- Learn the web player's own data requests ("pathfinder") ------------------
+// Spotify's official API rate-limits the web player's login, so Crate reads your
+// library the same way the web player does. These requests use "persisted query"
+// IDs that change when Spotify updates the player, so we learn them by watching.
+const PF_SKIP = new Set(["cookie", "user-agent", "origin", "referer", "host", "content-length",
+  "accept-encoding", "connection", "content-type", "authorization", "client-token"]);
+
+async function mergeStore(key, patch) {
+  const cur = (await chrome.storage.local.get(key))[key] || {};
+  await chrome.storage.local.set({ [key]: { ...cur, ...patch } });
+}
+
+chrome.webRequest.onBeforeRequest.addListener(
+  (d) => {
+    try {
+      const u = new URL(d.url);
+      let op, hash, variables;
+      if (d.method === "POST" && d.requestBody?.raw?.[0]?.bytes) {
+        const body = JSON.parse(new TextDecoder().decode(d.requestBody.raw[0].bytes));
+        op = body.operationName;
+        hash = body.extensions?.persistedQuery?.sha256Hash;
+        variables = body.variables;
+      } else {
+        op = u.searchParams.get("operationName");
+        hash = JSON.parse(u.searchParams.get("extensions") || "{}").persistedQuery?.sha256Hash;
+        variables = JSON.parse(u.searchParams.get("variables") || "{}");
+      }
+      if (op && hash) {
+        mergeStore("pathfinderOps", { [op]: { hash, method: d.method, endpoint: u.origin + u.pathname, variables: variables || {}, at: Date.now() } });
+      }
+    } catch {}
+  },
+  { urls: ["https://api-partner.spotify.com/pathfinder/*"] },
+  ["requestBody"]
+);
+
+chrome.webRequest.onSendHeaders.addListener(
+  (d) => {
+    if (d.initiator?.startsWith("chrome-extension://")) return;
+    const m = d.url.match(/\/playlist\/v2\/user\/([^/]+)\/rootlist/);
+    if (m) chrome.storage.local.set({ spotifyUser: decodeURIComponent(m[1]) });
+    if (!d.url.includes("/pathfinder/")) return;
+    const keep = {};
+    for (const h of d.requestHeaders || []) {
+      const n = h.name.toLowerCase();
+      if (!PF_SKIP.has(n) && !n.startsWith("sec-")) keep[n] = h.value;
+    }
+    chrome.storage.local.set({ pathfinderHeaders: keep });
+  },
+  { urls: ["https://*.spotify.com/*"] },
+  ["requestHeaders", "extraHeaders"]
+);
+
+// Visit a page in a hidden tab so the web player makes (and we learn) a request type.
+let discovering = Promise.resolve();
+function discover(path, ops, timeoutMs = 20000) {
+  const run = async () => {
+    const have = (await chrome.storage.local.get("pathfinderOps")).pathfinderOps || {};
+    if (ops.some((o) => have[o])) return { ok: true };
+    const tab = await chrome.tabs.create({ url: "https://open.spotify.com" + path, active: false });
+    const found = await new Promise((resolve) => {
+      const keepAlive = setInterval(() => chrome.runtime.getPlatformInfo(() => {}), 10000);
+      const finish = (v) => { clearTimeout(t); clearInterval(keepAlive); chrome.storage.onChanged.removeListener(on); resolve(v); };
+      const on = (c) => { const v = c.pathfinderOps?.newValue; if (v && ops.some((o) => v[o])) setTimeout(() => finish(true), 800); };
+      const t = setTimeout(() => finish(false), timeoutMs);
+      chrome.storage.onChanged.addListener(on);
+    });
+    try { await chrome.tabs.remove(tab.id); } catch {}
+    return found ? { ok: true } : { ok: false, error: `Couldn't learn ${ops[0]} from the web player` };
+  };
+  const p = discovering.then(run, run);
+  discovering = p.catch(() => {});
+  return p;
+}
+
 async function freshAuth() {
   const { spotifyAuth } = await chrome.storage.local.get("spotifyAuth");
   if (spotifyAuth?.token && Date.now() - spotifyAuth.capturedAt < TOKEN_MAX_AGE) return spotifyAuth;
@@ -93,7 +168,7 @@ async function ensureSpotifyAuth(force) {
       tab = existing;
       await chrome.tabs.reload(existing.id);
     } else {
-      tab = await chrome.tabs.create({ url: "https://open.spotify.com/collection/playlists", active: false });
+      tab = await chrome.tabs.create({ url: "https://open.spotify.com/collection/tracks", active: false });
       opened = true;
     }
     const auth = await waitForNewToken(since, 25000);
@@ -107,6 +182,17 @@ async function ensureSpotifyAuth(force) {
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (msg?.type === "ensureSpotifyAuth") {
     ensureSpotifyAuth(!!msg.force).then(reply, (e) => reply({ ok: false, error: String(e?.message || e) }));
+    return true;
+  }
+  if (msg?.type === "discover") {
+    discover(msg.path, msg.ops, msg.timeout).then(reply, (e) => reply({ ok: false, error: String(e) }));
+    return true;
+  }
+  if (msg?.type === "forgetOp") {
+    chrome.storage.local.get("pathfinderOps").then(({ pathfinderOps = {} }) => {
+      delete pathfinderOps[msg.op];
+      chrome.storage.local.set({ pathfinderOps }).then(() => reply({ ok: true }));
+    });
     return true;
   }
   if (msg?.type === "clearSpotifyAuth") {

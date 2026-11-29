@@ -152,13 +152,16 @@ async function connectSpotify(force) {
   if (connecting) return;
   connecting = true;
   const t0 = Date.now();
-  const tick = setInterval(() => setConn("spotify", false, `Signing in through the Spotify web player… ${Math.round((Date.now() - t0) / 1000)}s`), 1000);
+  let waitLeft = 0;
+  sp.onWait = (left) => { waitLeft = left; };
+  const tick = setInterval(() => {
+    if (waitLeft > 0) setConn("spotify", false, `Spotify asked us to pause — continuing in ${waitLeft}s (this is normal, don't click again)`);
+    else setConn("spotify", false, `Signing in through the Spotify web player… ${Math.round((Date.now() - t0) / 1000)}s`);
+    waitLeft = 0;
+  }, 1000);
   setConn("spotify", false, "Signing in through the Spotify web player…");
   try {
-    const u = await Promise.race([
-      sp.init(force),
-      new Promise((_, rej) => setTimeout(() => rej(new Error("Timed out waiting for Spotify. Click \u201cOpen Spotify\u201d, make sure you're logged in, then try again.")), 45000)),
-    ]);
+    const u = await sp.init(force);
     state.spotifyOk = true;
     setConn("spotify", true, `Signed in as ${u.display_name || u.id}${u.product ? ` · ${u.product}` : ""}`);
     $("#libStatus").textContent = "Ready. Click \u201cLoad my library\u201d.";
@@ -166,11 +169,12 @@ async function connectSpotify(force) {
     state.spotifyOk = false;
     const msg = e.status === 401 ? "Spotify says you're logged out. Click \u201cOpen Spotify\u201d and log in, then try again." : e.message;
     // Diagnostic line so we can tell which step failed
-    const { spotifyAuth: a } = await chrome.storage.local.get("spotifyAuth");
+    const { spotifyAuth: a, pathfinderOps: ops = {} } = await chrome.storage.local.get(["spotifyAuth", "pathfinderOps"]);
     const seen = a?.token
       ? `sign-in seen ${Math.round((Date.now() - a.capturedAt) / 1000)}s ago on ${a.seenOn || "?"}, ${a.clientToken ? "with" : "no"} client token`
       : "no sign-in seen from the Spotify page";
-    setConn("spotify", false, `${msg} [Details: ${seen}${e.status ? `, check returned ${e.status}` : ""}]`);
+    const learned = Object.keys(ops);
+    setConn("spotify", false, `${msg} [Details: ${seen}${e.status ? `, check returned ${e.status}` : ""}, learned: ${learned.length ? learned.join("/") : "none"}]`);
   } finally {
     clearInterval(tick);
     connecting = false;
@@ -238,7 +242,7 @@ async function loadLibrary() {
   try {
     if (!state.spotifyOk) await connectSpotify(false);
     if (!state.spotifyOk) throw new Error("Connect Spotify first.");
-    sp.onWait = (s) => ($("#libStatus").textContent = `Spotify asked us to slow down — waiting ${s}s…`);
+    sp.onWait = (s) => ($("#libStatus").textContent = `Spotify asked us to pause — continuing in ${s}s (this is normal)…`);
     $("#libStatus").textContent = "Reading your playlists and folders…";
     const { tree, foldersOk } = await sp.libraryTree((n, t) => ($("#libStatus").textContent = `Reading playlists… ${n}${t ? "/" + t : ""}`));
     $("#libStatus").textContent = "Reading Liked Songs and saved albums…";
