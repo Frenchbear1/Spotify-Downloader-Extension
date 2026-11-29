@@ -28,6 +28,46 @@ IS_WIN = os.name == "nt"
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+def refresh_path():
+    """
+    Programs installed after Chrome (or this window) opened aren't on our PATH yet.
+    Re-read PATH from the registry and add winget's shortcut folder, so newly
+    installed ffmpeg / Deno are found without restarting Chrome or Windows.
+    """
+    if os.name != "nt":
+        return
+    parts = os.environ.get("PATH", "").split(os.pathsep)
+    try:
+        import winreg
+        for root, key in ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                          (winreg.HKEY_CURRENT_USER, r"Environment")):
+            try:
+                with winreg.OpenKey(root, key) as k:
+                    val, _ = winreg.QueryValueEx(k, "Path")
+                    parts += os.path.expandvars(val).split(os.pathsep)
+            except OSError:
+                pass
+    except Exception:
+        pass
+    local = os.environ.get("LOCALAPPDATA", "")
+    parts += [os.path.join(local, "Microsoft", "WinGet", "Links"),
+              os.path.join(os.environ.get("USERPROFILE", ""), ".deno", "bin")]
+    # winget "portable" packages live in their own folders; add any with deno/ffmpeg inside
+    pkgs = Path(local) / "Microsoft" / "WinGet" / "Packages"
+    if pkgs.is_dir():
+        for exe in ("deno.exe", "ffmpeg.exe"):
+            for hit in list(pkgs.glob(f"*/{exe}")) + list(pkgs.glob(f"*/*/bin/{exe}")):
+                parts.append(str(hit.parent))
+    seen, clean = set(), []
+    for p in parts:
+        if p and p.lower() not in seen:
+            seen.add(p.lower())
+            clean.append(p)
+    os.environ["PATH"] = os.pathsep.join(clean)
+
+
+refresh_path()
+
 APP_DIR = Path(os.environ.get("APPDATA") or Path.home() / ".config") / "Crate"
 CONFIG_PATH = APP_DIR / "config.json"
 COOKIE_DIR = APP_DIR / "cookies"
@@ -749,6 +789,7 @@ WORKER = Worker()
 
 # ------------------------------------------------------------ environment ----
 def environment():
+    refresh_path()
     def has_mod(m):
         try:
             __import__(m)
