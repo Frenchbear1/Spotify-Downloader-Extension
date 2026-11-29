@@ -4,6 +4,20 @@
 const API = "https://api.spotify.com/v1";
 const MIN_GAP_MS = 400; // official API: at most ~2.5 requests per second
 const PF_GAP_MS = 120;  // web player requests
+const PF_ENDPOINT = "https://api-partner.spotify.com/pathfinder/v2/query";
+// Variables each web player request expects (anything learned live overrides these)
+const DEFAULT_VARS = {
+  fetchPlaylist: { enableWatchFeedEntrypoint: false },
+  fetchPlaylistContents: {},
+  fetchPlaylistMetadata: { enableWatchFeedEntrypoint: false },
+  getAlbum: { locale: "" },
+  queryAlbumTracks: {},
+  profileAttributes: {},
+  fetchLibraryTracks: {},
+  libraryV3: { filters: [], order: null, textFilter: "", features: ["LIKED_SONGS", "YOUR_EPISODES"], flatten: false,
+    expandedFolders: [], folderUri: null, includeFoldersWhenFlattening: true },
+};
+const LIKED_FALLBACK_URI = "spotify:playlist:37i9dQZF1F5p3rmiWPIYgZ";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export class SpotifyError extends Error {
@@ -135,14 +149,20 @@ export function parseRootlist(json) {
 }
 
 export class Spotify {
-  constructor() { this.auth = null; this.user = null; }
+  constructor() { this.auth = null; this.user = null; this.notes = []; }
+
+  note(msg) {
+    this.notes.push(`${new Date().toLocaleTimeString()} ${msg}`);
+    this.notes = this.notes.slice(-40);
+    console.warn("[Crate]", msg);
+  }
 
   async init(force = false) {
     const r = await chrome.runtime.sendMessage({ type: "ensureSpotifyAuth", force });
     if (!r?.ok) throw new SpotifyError(401, r?.error || "Not signed in to Spotify");
     this.auth = r.auth;
     this.user = await this.whoAmI();
-    if (!this.user?.id) {
+    if (!this.user) {
       if (!force) return this.init(true);
       throw new SpotifyError(401, "Spotify is open but not signed in. Log in at open.spotify.com.");
     }
@@ -155,18 +175,26 @@ export class Spotify {
       const d = await this.pf(["profileAttributes"], {}, "/");
       const p = findObj(d, (o) => typeof o.username === "string");
       if (p?.username) return { id: p.username, display_name: p.name || p.username };
-    } catch (e) { console.warn("profileAttributes", e); }
+    } catch (e) { this.note(`profileAttributes: ${e.message}`); }
     const { spotifyUser } = await chrome.storage.local.get("spotifyUser");
     if (spotifyUser) return { id: spotifyUser, display_name: spotifyUser };
     try { return await this.api("/me"); } catch (e) {
       if (e.status === 401) return null;
-      throw e;
+      this.note(`/me: ${e.message}`);
     }
+    // We do have a working sign-in; we just don't know the username. Folders then come from libraryV3.
+    return { id: null, display_name: "your Spotify account" };
   }
 
   // ---- web player ("pathfinder") requests --------------------------------------
   async pf(opNames, vars, discoverPath, attempt = 0) {
-    let { pathfinderOps: ops = {}, pathfinderHeaders: hdrs = {} } = await chrome.storage.local.get(["pathfinderOps", "pathfinderHeaders"]);
+    if (!Spotify.bundleTried) {
+      Spotify.bundleTried = true;
+      const r = await chrome.runtime.sendMessage({ type: "learnBundle" });
+      if (!r?.ok) this.note(`bundle: ${r?.error}`);
+    }
+    let { pathfinderOps: ops = {}, pathfinderHeaders: hdrs = {}, spotifyAppVersion } =
+      await chrome.storage.local.get(["pathfinderOps", "pathfinderHeaders", "spotifyAppVersion"]);
     let name = opNames.find((n) => ops[n]);
     if (!name && discoverPath) {
       const r = await chrome.runtime.sendMessage({ type: "discover", path: discoverPath, ops: opNames });
@@ -176,14 +204,15 @@ export class Spotify {
     }
     if (!name) throw new SpotifyError(0, `web player request ${opNames[0]} not learned yet`);
     const op = ops[name];
-    const variables = { ...(op.variables || {}), ...vars };
-    const headers = { ...hdrs, authorization: "Bearer " + this.auth.token, accept: "application/json" };
+    const variables = { ...(DEFAULT_VARS[name] || {}), ...(op.variables || {}), ...vars };
+    const headers = { "app-platform": "WebPlayer", ...(spotifyAppVersion ? { "spotify-app-version": spotifyAppVersion } : {}),
+      ...hdrs, authorization: "Bearer " + this.auth.token, accept: "application/json" };
     if (this.auth.clientToken) headers["client-token"] = this.auth.clientToken;
     const extensions = { persistedQuery: { version: 1, sha256Hash: op.hash } };
     await this.pace(PF_GAP_MS);
     let res;
     if (op.method === "POST") {
-      res = await fetch(op.endpoint, { method: "POST", headers: { ...headers, "content-type": "application/json;charset=UTF-8" },
+      res = await fetch(op.endpoint || PF_ENDPOINT, { method: "POST", headers: { ...headers, "content-type": "application/json;charset=UTF-8" },
         body: JSON.stringify({ variables, operationName: name, extensions }) });
     } else {
       const q = new URLSearchParams({ operationName: name, variables: JSON.stringify(variables), extensions: JSON.stringify(extensions) });
@@ -200,12 +229,17 @@ export class Spotify {
     }
     const body = await res.json().catch(() => null);
     const stale = (body?.errors || []).some((e) => /persisted/i.test(e.message || "") || /PERSISTED/i.test(e.extensions?.code || ""));
-    if ((stale || res.status === 400 || res.status === 404) && attempt < 1 && discoverPath) {
-      // Spotify updated the web player: learn the new request ID and retry once.
+    if ((stale || res.status === 400 || res.status === 404) && attempt < 1) {
+      // Spotify updated the web player: re-read the request codes and retry once.
+      this.note(`${name}: ${res.status} ${stale ? "(outdated code)" : ""} -> relearning`);
       await chrome.runtime.sendMessage({ type: "forgetOp", op: name });
+      await chrome.runtime.sendMessage({ type: "learnBundle", force: true });
       return this.pf(opNames, vars, discoverPath, attempt + 1);
     }
-    if (!res.ok || !body?.data) throw new SpotifyError(res.status, `web player request ${name} failed (${res.status})`);
+    if (!res.ok || !body?.data) {
+      this.note(`${name}: failed ${res.status} ${JSON.stringify(body?.errors || "").slice(0, 160)}`);
+      throw new SpotifyError(res.status, `web player request ${name} failed (${res.status})`);
+    }
     return body.data;
   }
 
@@ -259,8 +293,10 @@ export class Spotify {
     }
     if (res.status === 429) {
       const ra = Number(res.headers.get("Retry-After")) || 10 * (attempt + 1);
-      if (ra > 15 * 60 || attempt >= 4) {
-        throw new SpotifyError(429, `Spotify is rate-limiting Crate and asked it to wait ${Math.round(ra / 60)} min. Leave it alone for a while, then try again.`);
+      // The official API often refuses web-player logins outright; don't sit in long waits for it.
+      if (ra > 20 || attempt >= 2) {
+        this.note(`official API 429 (wait ${ra}s) on ${url.slice(0, 60)}`);
+        throw new SpotifyError(429, `Spotify's official API is refusing this request (asked to wait ${ra}s).`);
       }
       // +2s margin so we don't arrive a moment too early and restart the penalty
       await chrome.storage.local.set({ spotifyPause: Date.now() + (ra + 2) * 1000 });
@@ -314,14 +350,17 @@ export class Spotify {
   // Returns { tree, foldersOk } where tree mirrors your sidebar (folders + playlists in order).
   async libraryTree(onProgress) {
     let tree = null, foldersOk = true;
-    try {
-      tree = await this.rootlist(); // same list the Spotify apps use, includes folders
-    } catch (e) {
-      console.warn("Folder list unavailable", e);
+    if (this.user?.id) {
+      try { tree = await this.rootlist(); } // same list the Spotify apps use, in your order, with folders
+      catch (e) { this.note(`rootlist: ${e.message}`); }
+    }
+    if (!tree || !tree.length) {
+      try { tree = await this.libraryV3Tree(null, onProgress); } // the web player's sidebar list
+      catch (e) { this.note(`libraryV3: ${e.message}`); }
     }
     if (!tree || !tree.length) {
       foldersOk = false;
-      tree = await this.playlistsFlatV1(onProgress); // official API backup (may be rate-limited)
+      tree = await this.playlistsFlatV1(onProgress); // official API, last resort
       return { tree, foldersOk };
     }
     // Fill in names / covers / song counts from the web player, a few at a time
@@ -416,6 +455,27 @@ export class Spotify {
     return this.playlistsFlatV1(onProgress);
   }
 
+  async libraryV3Tree(folderUri, onProgress, depth = 0) {
+    const out = [];
+    for (let offset = 0; offset < 10000; offset += 50) {
+      const d = await this.pf(["libraryV3"], { filters: ["Playlists"], folderUri, offset, limit: 50 }, "/collection/playlists");
+      const lib = findObj(d, (o) => Array.isArray(o.items) && typeof o.totalCount === "number");
+      for (const it of lib?.items || []) {
+        const x = it?.item?.data || it?.item || {};
+        const uri = it?.item?._uri || x.uri || "";
+        if (x.__typename === "Folder" && depth < 8) {
+          out.push({ type: "folder", id: uri, name: x.name || "Folder", children: await this.libraryV3Tree(uri, onProgress, depth + 1) });
+        } else if (x.__typename === "Playlist" && uri.startsWith("spotify:playlist:")) {
+          out.push({ type: "playlist", id: uri.split(":")[2], name: x.name, image: bestSource(x.images?.items?.[0]?.sources),
+            owner: x.ownerV2?.data?.name || null, total: null });
+        }
+      }
+      onProgress?.(out.length, lib?.totalCount);
+      if (!lib?.items?.length || offset + 50 >= (lib.totalCount ?? 0)) break;
+    }
+    return out;
+  }
+
   async playlistMeta(id) {
     const d = await this.pf(["fetchPlaylist", "fetchPlaylistMetadata", "fetchPlaylistContents"],
       { uri: `spotify:playlist:${id}`, offset: 0, limit: 1 }, `/playlist/${id}`);
@@ -445,23 +505,32 @@ export class Spotify {
     }
   }
 
+  // The web player now loads Liked Songs like a playlist with a special ID.
+  async likedSource() {
+    if (this._liked) return this._liked;
+    const r = await chrome.runtime.sendMessage({ type: "discoverLiked" });
+    if (r?.ok) this._liked = r;
+    else { this.note(`liked: ${r?.error}`); this._liked = { uri: LIKED_FALLBACK_URI, guessed: true }; }
+    return this._liked;
+  }
+
+  async likedPage(offset, limit) {
+    const src = await this.likedSource();
+    if (src.library) return this.pf(["fetchLibraryTracks"], { offset, limit }, "/collection/tracks");
+    return this.pf(["fetchPlaylistContents", "fetchPlaylist"], { uri: src.uri, offset, limit }, null);
+  }
+
   async likedCount() {
-    try {
-      const d = await this.pf(["fetchLibraryTracks"], { offset: 0, limit: 1 }, "/collection/tracks");
-      const c = findContent(d);
-      if (c) return c.totalCount;
-    } catch (e) { console.warn(e); }
-    return this.likedCountV1();
+    try { return findContent(await this.likedPage(0, 1))?.totalCount ?? null; }
+    catch (e) { this.note(`liked count: ${e.message}`); return null; }
   }
 
   async likedTracks(onProgress) {
-    try {
-      const { items } = await this.pfList(["fetchLibraryTracks"], {}, "/collection/tracks", 50, onProgress);
-      return items.map((it) => pfTrackFromItem(it)).filter(Boolean).map((t, i) => ({ ...t, position: i + 1 }));
-    } catch (e) {
-      console.warn("web player liked songs failed, trying official API", e);
-      return this.likedTracksV1(onProgress);
-    }
+    const src = await this.likedSource();
+    const ops = src.library ? ["fetchLibraryTracks"] : ["fetchPlaylistContents", "fetchPlaylist"];
+    const vars = src.library ? {} : { uri: src.uri };
+    const { items } = await this.pfList(ops, vars, null, src.library ? 50 : 100, onProgress);
+    return items.map((it) => pfTrackFromItem(it)).filter(Boolean).map((t, i) => ({ ...t, position: i + 1 }));
   }
 
   async savedAlbums(onProgress) {

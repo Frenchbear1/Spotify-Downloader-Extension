@@ -95,6 +95,71 @@ chrome.webRequest.onSendHeaders.addListener(
   ["requestHeaders", "extraHeaders"]
 );
 
+// ---- Read the request codes straight from the web player's code ---------------
+// The web player's JavaScript lists every request it can make with its current
+// code (operation name + sha256). Reading it there means Crate doesn't have to
+// wait for the player to happen to make a request.
+const PF_ENDPOINT = "https://api-partner.spotify.com/pathfinder/v2/query";
+let bundleLearned = 0;
+async function learnFromBundle(force) {
+  if (!force && Date.now() - bundleLearned < 6 * 3600 * 1000) return { ok: true, cached: true };
+  const html = await (await fetch("https://open.spotify.com/", { credentials: "omit" })).text();
+  const urls = [...new Set([...html.matchAll(/https:\/\/[a-z0-9.-]*spotifycdn\.com\/[^"'\s]+?\.js/g)].map((m) => m[0]))];
+  const found = {};
+  let version = null;
+  for (const u of urls.slice(0, 12)) {
+    let js;
+    try { js = await (await fetch(u)).text(); } catch { continue; }
+    for (const m of js.matchAll(/"([A-Za-z][A-Za-z0-9_]+)","(?:query|mutation)","([0-9a-f]{64})"/g)) found[m[1]] = m[2];
+    version ||= (js.match(/clientVersion:"([0-9][^"]{3,60})"/) || js.match(/"spotify-app-version"\s*[:,]\s*"([^"]+)"/) || [])[1] || null;
+  }
+  if (!Object.keys(found).length) return { ok: false, error: "Couldn't read request codes from the web player" };
+  const { pathfinderOps: cur = {} } = await chrome.storage.local.get("pathfinderOps");
+  const next = { ...cur };
+  for (const [op, hash] of Object.entries(found)) {
+    // a request seen live (with its exact variables) wins unless its code is outdated
+    if (!cur[op] || cur[op].hash !== hash) next[op] = { hash, method: "POST", endpoint: PF_ENDPOINT, variables: cur[op]?.hash === hash ? cur[op].variables : {}, source: "bundle", at: Date.now() };
+  }
+  await chrome.storage.local.set({ pathfinderOps: next, ...(version ? { spotifyAppVersion: version } : {}) });
+  bundleLearned = Date.now();
+  return { ok: true, count: Object.keys(found).length };
+}
+
+// Liked Songs: the web player loads them like a playlist with a special ID. Learn it
+// by opening Liked Songs in a hidden tab and noting what the player asks for.
+let likedWatch = null;
+chrome.webRequest.onBeforeRequest.addListener(
+  (d) => {
+    if (!likedWatch || d.tabId !== likedWatch.tabId) return;
+    try {
+      let body = {};
+      if (d.requestBody?.raw?.[0]?.bytes) body = JSON.parse(new TextDecoder().decode(d.requestBody.raw[0].bytes));
+      else { const u = new URL(d.url); body = { operationName: u.searchParams.get("operationName"), variables: JSON.parse(u.searchParams.get("variables") || "{}") }; }
+      const op = body.operationName || "";
+      if (/^fetchPlaylist/.test(op) && body.variables?.uri) likedWatch.done({ uri: body.variables.uri, op });
+      else if (op === "fetchLibraryTracks") likedWatch.done({ library: true, op });
+    } catch {}
+  },
+  { urls: ["https://api-partner.spotify.com/pathfinder/*"] },
+  ["requestBody"]
+);
+
+async function discoverLiked() {
+  const { likedSource } = await chrome.storage.local.get("likedSource");
+  if (likedSource) return { ok: true, ...likedSource };
+  const tab = await chrome.tabs.create({ url: "https://open.spotify.com/collection/tracks", active: false });
+  const res = await new Promise((resolve) => {
+    const keepAlive = setInterval(() => chrome.runtime.getPlatformInfo(() => {}), 10000);
+    const t = setTimeout(() => finish(null), 25000);
+    function finish(v) { clearTimeout(t); clearInterval(keepAlive); likedWatch = null; resolve(v); }
+    likedWatch = { tabId: tab.id, done: finish };
+  });
+  try { await chrome.tabs.remove(tab.id); } catch {}
+  if (!res) return { ok: false, error: "Couldn't see how the web player loads Liked Songs" };
+  await chrome.storage.local.set({ likedSource: res });
+  return { ok: true, ...res };
+}
+
 // Visit a page in a hidden tab so the web player makes (and we learn) a request type.
 let discovering = Promise.resolve();
 function discover(path, ops, timeoutMs = 20000) {
@@ -184,6 +249,14 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     ensureSpotifyAuth(!!msg.force).then(reply, (e) => reply({ ok: false, error: String(e?.message || e) }));
     return true;
   }
+  if (msg?.type === "learnBundle") {
+    learnFromBundle(!!msg.force).then(reply, (e) => reply({ ok: false, error: String(e?.message || e) }));
+    return true;
+  }
+  if (msg?.type === "discoverLiked") {
+    discoverLiked().then(reply, (e) => reply({ ok: false, error: String(e?.message || e) }));
+    return true;
+  }
   if (msg?.type === "discover") {
     discover(msg.path, msg.ops, msg.timeout).then(reply, (e) => reply({ ok: false, error: String(e) }));
     return true;
@@ -218,7 +291,10 @@ chrome.action.onClicked.addListener(async () => {
 });
 
 // ---- background progress badge ------------------------------------------------
-chrome.runtime.onInstalled.addListener(() => chrome.alarms.create("poll", { periodInMinutes: 0.5 }));
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.alarms.create("poll", { periodInMinutes: 0.5 });
+  chrome.storage.local.remove(["spotifyPause", "likedSource"]); // fresh start after an update
+});
 chrome.runtime.onStartup.addListener(() => chrome.alarms.create("poll", { periodInMinutes: 0.5 }));
 
 chrome.alarms.onAlarm.addListener(async (a) => {

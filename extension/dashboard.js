@@ -181,6 +181,28 @@ async function connectSpotify(force) {
   }
 }
 
+$("#copyDiag").addEventListener("click", async () => {
+  const st = await chrome.storage.local.get(null);
+  const a = st.spotifyAuth || {};
+  const diag = {
+    version: chrome.runtime.getManifest().version,
+    signIn: a.token ? { seenSecondsAgo: Math.round((Date.now() - a.capturedAt) / 1000), on: a.seenOn, clientToken: !!a.clientToken, spclient: a.spclientHost } : "none",
+    user: sp.user, spotifyUser: st.spotifyUser || null, likedSource: st.likedSource || null,
+    appVersion: st.spotifyAppVersion || null,
+    pauseSecondsLeft: st.spotifyPause ? Math.max(0, Math.round((st.spotifyPause - Date.now()) / 1000)) : 0,
+    learned: Object.fromEntries(Object.entries(st.pathfinderOps || {})
+      .filter(([k]) => /playlist|library|album|profile|liked/i.test(k))
+      .map(([k, v]) => [k, `${v.source || "live"}:${v.hash.slice(0, 8)}`])),
+    learnedTotal: Object.keys(st.pathfinderOps || {}).length,
+    headers: Object.keys(st.pathfinderHeaders || {}),
+    notes: sp.notes,
+    card: $('.conn[data-site="spotify"] .conn-status').textContent,
+  };
+  await navigator.clipboard.writeText(JSON.stringify(diag, null, 1));
+  $("#copyDiag").textContent = "Copied ✓";
+  setTimeout(() => ($("#copyDiag").textContent = "Copy diagnostics"), 2000);
+});
+
 $("#openSpotify").addEventListener("click", () => chrome.tabs.create({ url: "https://open.spotify.com/" }));
 
 // If a Spotify sign-in shows up (e.g. you just logged in at open.spotify.com), connect automatically.
