@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Crate — Spotify to MP3",
   "short_name": "Crate",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Pull your Spotify library (folders, playlists, order, covers) and build a matching MP3 library from YouTube.",
   "action": {
     "default_title": "Open Crate",
@@ -40,5 +40,28 @@
     "https://*.youtube.com/*",
     "http://127.0.0.1:8765/*"
   ],
-  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAq8HicN5uy7YK6XhOFKKOePu8MRwu23HA0sg1bliGXvI63uKgvJ+/x+2sY5sH5SYa65y6r0gH+a1mLTrP0JVLoOV9RyGwVKTRDCsmucPg49oOnEVrJCqd8EUkXyrKoyIyIlwxE2wc8Wxb55Qh6aV8K/KOSkHiMWK/46ep8mLx0WYEGSdiQWA9czmcmBZhzh1PCev/cDOpr9feLpbMTxclhzsEQ53RpRzgIePW8kKhEK9DeNEf17SzjJ3vRybQbayV1oqqB7fdT04IzyLFnJ1rck07+1w542tvixy/KN8uQ3xgl0yy3+mSAU8EAjhoNWDDerpUh02Pe3Dha/ZB8aw1IQIDAQAB"
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAq8HicN5uy7YK6XhOFKKOePu8MRwu23HA0sg1bliGXvI63uKgvJ+/x+2sY5sH5SYa65y6r0gH+a1mLTrP0JVLoOV9RyGwVKTRDCsmucPg49oOnEVrJCqd8EUkXyrKoyIyIlwxE2wc8Wxb55Qh6aV8K/KOSkHiMWK/46ep8mLx0WYEGSdiQWA9czmcmBZhzh1PCev/cDOpr9feLpbMTxclhzsEQ53RpRzgIePW8kKhEK9DeNEf17SzjJ3vRybQbayV1oqqB7fdT04IzyLFnJ1rck07+1w542tvixy/KN8uQ3xgl0yy3+mSAU8EAjhoNWDDerpUh02Pe3Dha/ZB8aw1IQIDAQAB",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://open.spotify.com/*"
+      ],
+      "js": [
+        "spotify-hook.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://open.spotify.com/*"
+      ],
+      "js": [
+        "spotify-bridge.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ]
 }

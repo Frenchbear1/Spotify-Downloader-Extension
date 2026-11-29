@@ -9,8 +9,26 @@ const TOKEN_MAX_AGE = 45 * 60 * 1000; // web player tokens last ~1 hour
 // ---- Spotify token capture -------------------------------------------------
 // The Spotify web player sends "Authorization: Bearer ..." and "client-token"
 // headers on its own API calls. We read them (read-only) so Crate can make the
-// same calls on your behalf.
-let lastSaved = "";
+// same calls on your behalf. Two sources feed record():
+//   1. webRequest: sees the headers on requests to any *.spotify.com server
+//   2. spotify-hook.js: runs inside open.spotify.com and reports the headers
+//      the page itself sets (backup in case webRequest misses them)
+let lastWrite = { token: "", at: 0 };
+
+async function record({ token, clientToken, host }) {
+  if (!token || token.length < 20) return;
+  const now = Date.now();
+  const isSpclient = !!host && host.includes("spclient");
+  // Same token seen moments ago and nothing new to add? Skip the write.
+  if (token === lastWrite.token && now - lastWrite.at < 5000 && !clientToken && !isSpclient) return;
+  lastWrite = { token, at: now };
+  const { spotifyAuth = {} } = await chrome.storage.local.get("spotifyAuth");
+  const next = { ...spotifyAuth, token, capturedAt: now }; // capturedAt = last time we saw it in use
+  if (clientToken) next.clientToken = clientToken;
+  if (isSpclient) next.spclientHost = host;
+  await chrome.storage.local.set({ spotifyAuth: next });
+}
+
 chrome.webRequest.onBeforeSendHeaders.addListener(
   (details) => {
     if (details.initiator && details.initiator.startsWith("chrome-extension://")) return;
@@ -18,32 +36,9 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
     const get = (n) => headers.find((h) => h.name.toLowerCase() === n)?.value;
     const auth = get("authorization");
     if (!auth || !auth.toLowerCase().startsWith("bearer ")) return;
-    const token = auth.slice(7).trim();
-    const clientToken = get("client-token");
-    const host = new URL(details.url).host;
-    const isSpclient = host.includes("spclient");
-    const sig = token + "|" + (clientToken || "") + "|" + (isSpclient ? host : "");
-    if (sig === lastSaved) return;
-    lastSaved = sig;
-    chrome.storage.local.get("spotifyAuth").then(({ spotifyAuth = {} }) => {
-      const next = {
-        ...spotifyAuth,
-        token,
-        capturedAt: spotifyAuth.token === token ? spotifyAuth.capturedAt : Date.now(),
-      };
-      if (clientToken) next.clientToken = clientToken;
-      if (isSpclient) next.spclientHost = host;
-      chrome.storage.local.set({ spotifyAuth: next });
-    });
+    record({ token: auth.slice(7).trim(), clientToken: get("client-token"), host: new URL(details.url).host });
   },
-  {
-    urls: [
-      "https://api.spotify.com/*",
-      "https://api-partner.spotify.com/*",
-      "https://*.spclient.spotify.com/*",
-      "https://spclient.wg.spotify.com/*",
-    ],
-  },
+  { urls: ["https://*.spotify.com/*"] },
   ["requestHeaders", "extraHeaders"]
 );
 
@@ -55,19 +50,29 @@ async function freshAuth() {
 
 function waitForNewToken(since, timeoutMs) {
   return new Promise((resolve) => {
+    let settled = false, grace = null;
     const done = (v) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      clearInterval(keepAlive);
       chrome.storage.onChanged.removeListener(onChange);
       resolve(v);
     };
     const onChange = (changes) => {
       const v = changes.spotifyAuth?.newValue;
-      if (v?.token && v.capturedAt >= since) {
-        // give the player a moment to also make a spclient call (for client-token)
-        setTimeout(async () => done((await chrome.storage.local.get("spotifyAuth")).spotifyAuth), 2500);
+      if (v?.token && v.capturedAt >= since && !grace) {
+        // give the player a moment to also call spclient (for client-token + folders)
+        grace = setTimeout(async () => done((await chrome.storage.local.get("spotifyAuth")).spotifyAuth), 3000);
       }
     };
-    const timer = setTimeout(() => done(null), timeoutMs);
+    // keep the service worker awake while we wait
+    const keepAlive = setInterval(() => chrome.runtime.getPlatformInfo(() => {}), 10000);
+    const timer = setTimeout(async () => {
+      // timed out — but use whatever arrived during the wait, if anything
+      const { spotifyAuth } = await chrome.storage.local.get("spotifyAuth");
+      done(spotifyAuth?.token && spotifyAuth.capturedAt >= since ? spotifyAuth : null);
+    }, timeoutMs);
     chrome.storage.onChanged.addListener(onChange);
   });
 }
@@ -81,24 +86,36 @@ async function ensureSpotifyAuth(force) {
   if (refreshing) return refreshing;
   refreshing = (async () => {
     const since = Date.now();
-    // Open the web player quietly in the background; it signs in with your cookies.
-    const tab = await chrome.tabs.create({ url: "https://open.spotify.com/collection/playlists", active: false });
-    const auth = await waitForNewToken(since, 30000);
-    try { await chrome.tabs.remove(tab.id); } catch {}
-    if (!auth) return { ok: false, error: "Couldn't get a Spotify sign-in. Open open.spotify.com, make sure you're logged in, then try again." };
+    // Reuse a Spotify tab you already have open (just reload it); otherwise open one quietly.
+    const [existing] = await chrome.tabs.query({ url: "https://open.spotify.com/*" });
+    let tab, opened = false;
+    if (existing) {
+      tab = existing;
+      await chrome.tabs.reload(existing.id);
+    } else {
+      tab = await chrome.tabs.create({ url: "https://open.spotify.com/collection/playlists", active: false });
+      opened = true;
+    }
+    const auth = await waitForNewToken(since, 25000);
+    if (opened) { try { await chrome.tabs.remove(tab.id); } catch {} }
+    if (!auth) return { ok: false, error: "Spotify didn't respond. Click \u201cOpen Spotify\u201d, make sure you're logged in, then click \u201cUse Chrome sign-in\u201d again." };
     return { ok: true, auth };
   })();
   try { return await refreshing; } finally { refreshing = null; }
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (msg?.type === "ensureSpotifyAuth") {
-    ensureSpotifyAuth(!!msg.force).then(reply);
+    ensureSpotifyAuth(!!msg.force).then(reply, (e) => reply({ ok: false, error: String(e?.message || e) }));
     return true;
   }
   if (msg?.type === "clearSpotifyAuth") {
+    lastWrite = { token: "", at: 0 };
     chrome.storage.local.remove("spotifyAuth").then(() => reply({ ok: true }));
     return true;
+  }
+  if (msg?.type === "spotifyPageToken" && sender.url?.startsWith("https://open.spotify.com/")) {
+    record(msg);
   }
 });
 

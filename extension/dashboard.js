@@ -147,18 +147,37 @@ function setConn(site, ok, text) {
   $(".conn-status", el).textContent = text;
 }
 
+let connecting = false;
 async function connectSpotify(force) {
+  if (connecting) return;
+  connecting = true;
+  const t0 = Date.now();
+  const tick = setInterval(() => setConn("spotify", false, `Signing in through the Spotify web player… ${Math.round((Date.now() - t0) / 1000)}s`), 1000);
   setConn("spotify", false, "Signing in through the Spotify web player…");
   try {
-    const u = await sp.init(force);
+    const u = await Promise.race([
+      sp.init(force),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("Timed out waiting for Spotify. Click \u201cOpen Spotify\u201d, make sure you're logged in, then try again.")), 45000)),
+    ]);
     state.spotifyOk = true;
     setConn("spotify", true, `Signed in as ${u.display_name || u.id}${u.product ? ` · ${u.product}` : ""}`);
-    $("#libStatus").textContent = "Ready. Click “Load my library”.";
+    $("#libStatus").textContent = "Ready. Click \u201cLoad my library\u201d.";
   } catch (e) {
     state.spotifyOk = false;
-    setConn("spotify", false, e.message);
+    const msg = e.status === 401 ? "Spotify says you're logged out. Click \u201cOpen Spotify\u201d and log in, then try again." : e.message;
+    setConn("spotify", false, msg);
+  } finally {
+    clearInterval(tick);
+    connecting = false;
   }
 }
+
+$("#openSpotify").addEventListener("click", () => chrome.tabs.create({ url: "https://open.spotify.com/" }));
+
+// If a Spotify sign-in shows up (e.g. you just logged in at open.spotify.com), connect automatically.
+chrome.storage.onChanged.addListener((changes) => {
+  if (changes.spotifyAuth?.newValue?.token && !state.spotifyOk && !connecting) connectSpotify(false);
+});
 
 async function youtubeFromChrome(site) {
   const urls = site === "ytmusic" ? ["https://music.youtube.com/"] : ["https://www.youtube.com/"];
