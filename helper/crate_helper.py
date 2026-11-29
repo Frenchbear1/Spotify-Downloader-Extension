@@ -898,6 +898,7 @@ def send_to_dabarre(crate_lib, lib_path):
                 n += 1
             used.add(arc.lower())
             z.writestr(arc, collection_csv(c))
+            c["csv"] = arc  # lets Da Barre pair each CSV with its folders/covers below
         z.writestr("crate-library.json", json.dumps(crate_lib, ensure_ascii=False))
     link = {"app": "Crate", "version": VERSION, "updated": crate_lib["updated"], "library": str(lib_path),
             "outputDir": crate_lib["root"], "zip": str(zpath), "includes": crate_lib["includes"]}
