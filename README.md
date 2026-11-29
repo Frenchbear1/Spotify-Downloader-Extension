@@ -1,0 +1,91 @@
+# Crate — Spotify library → MP3 folders
+
+Crate reads your whole Spotify library (Liked Songs, every playlist, your playlist **folders**, saved albums, the **song order**, and all the **cover art**), finds each song on YouTube Music / YouTube, and builds a matching MP3 library on your PC.
+
+**No Spotify developer account needed.** Crate signs in using your normal Spotify login. You can use the login already in Chrome, or upload a cookies file.
+
+It has two parts:
+
+| Part | What it does |
+|---|---|
+| `extension/` (Chrome) | Spotify sign-in, cookie upload, the library picker, the progress screen |
+| `helper/` (Windows, Python) | Finds songs on YouTube, downloads them, converts to MP3, tags them and puts them in folders. It runs in the background, so downloads keep going after you close Chrome. |
+
+---
+
+## Setup (one time)
+
+### 1. Helper
+1. Unzip Crate somewhere permanent, for example `Documents\Crate`.
+2. Open the `helper` folder and double-click **`setup.bat`**. It installs Python (if needed), ffmpeg, Deno (yt-dlp needs it for YouTube) and the Python packages.
+   - If it says Python was just installed, close the window and run `setup.bat` again.
+3. Start the helper:
+   - **`start-hidden.vbs`**: runs in the background with no window.
+   - **`start.bat`**: runs with a window so you can watch the log.
+   - **`add-to-startup.bat`**: starts the helper automatically every time you sign in to Windows.
+   - **`stop.bat`**: stops a background helper.
+
+### 2. Extension
+1. Open `chrome://extensions` and turn on **Developer mode** (top right).
+2. Click **Load unpacked** and pick the `extension` folder.
+3. Pin Crate and click its icon to open the dashboard.
+
+---
+
+## Using it
+
+1. **Connect accounts**
+   - **Spotify (required):** click *Use Chrome sign-in* if you're logged in to open.spotify.com in Chrome. Crate briefly opens the web player in a background tab to pick up your sign-in. Or click *Upload cookies* and choose a `.txt` or `.json` cookie export (it must contain `sp_dc`).
+   - **YouTube / YouTube Music (optional):** helps with age-restricted videos. With YouTube Music Premium you also get better source audio.
+2. **Load my library.** Your sidebar appears with the same folders and order as in Spotify.
+   - Tick a folder to select everything in it, tick single playlists, or click ▸ next to a playlist to choose individual songs.
+   - *Select everything* grabs your whole library.
+3. **Options:**
+   - Save folder and MP3 quality (320 kbps or V0).
+   - **Songs at once:** *Auto* picks from your CPU (half your cores, max 4). You can also set 1–6 yourself; you can change it mid-download. Going above about 4 can make YouTube slow you down.
+   - **Cover art:** *Highest available* grabs Spotify's original artwork (usually 1400–2000 px) instead of the 640 px version. Auto-made playlist covers (the 2×2 grids) are rebuilt from the four full-size album covers.
+   - **Cover inside each MP3:** 1000 px by default, so files stay small and every player can read it. The saved `.jpg` covers are always full size.
+   - Songs that appear in several playlists are hard-linked (no extra disk space) or copied.
+4. **Start downloading.** You can close the tab: the toolbar badge shows progress and you get a notification when it finishes.
+5. **Needs a look:** songs that failed or had an unsure match are listed with other YouTube results. Click *Use this* or paste the right YouTube link to re-download that song.
+
+---
+
+## What you get
+
+```
+Music\Crate\
+├─ Liked Songs\
+│  ├─ cover.jpg                       ← playlist cover (full size)
+│  ├─ 001 - Queen - Bohemian Rhapsody.mp3   ← numbered in Spotify order
+│  ├─ covers\001 - Queen - Bohemian Rhapsody.jpg   ← song cover (full size, up to ~2000px)
+│  ├─ Liked Songs.m3u8                ← ordered playlist file
+│  └─ playlist.json                   ← full details: order, Spotify IDs, YouTube source, status
+├─ Playlists\
+│  └─ Driving\                        ← your Spotify folders
+│     └─ Summer\
+│        └─ Road Trip\ …same layout…
+├─ Albums\
+│  └─ The Beatles - Abbey Road\ …
+├─ library.json                       ← map of every folder/playlist Crate has made
+└─ _library\                          ← one master copy of each song (don't delete)
+```
+
+Every MP3 is tagged with the title, artists, album, album artist, track/disc number, year, ISRC, the embedded album cover, and the Spotify URI plus the YouTube source link.
+
+## How matching works
+For each song Crate searches YouTube Music by **ISRC** (the exact official recording) first. Then it searches by artist + title among songs, then videos, then regular YouTube. Every result gets a score:
+- **duration** matters most (within 2 s is best)
+- then the title, artist and album
+- live, remix, cover, sped-up, nightcore, karaoke, etc. lose points unless the Spotify title has those words too
+
+Songs that already downloaded are reused, so you can stop and restart, or run new playlists later, without downloading them again.
+
+## Troubleshooting
+- **"Helper not running":** start `start-hidden.vbs`. The helper listens on `127.0.0.1:8765` and only accepts commands from the extension.
+- **Spotify won't connect:** open open.spotify.com in Chrome, make sure you're logged in, and click *Use Chrome sign-in* again.
+- **"Couldn't read your playlist folders":** Spotify changed its private endpoint. Your playlists still download; they just won't be sorted into folders.
+- **Lots of YouTube failures:** run `setup.bat` again to update yt-dlp (YouTube changes often), then *Retry failed*.
+- **Log file:** `%APPDATA%\Crate\helper.log`.
+
+> Note: downloading from YouTube is against YouTube's terms of service. Crate is meant for your own personal library.

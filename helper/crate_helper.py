@@ -1,0 +1,971 @@
+"""
+Crate helper — runs on your PC in the background and does the heavy work the
+Chrome extension can't: finding each Spotify song on YouTube, downloading it as
+MP3, tagging it with Spotify's metadata and cover art, and laying everything out
+in folders that mirror your Spotify library (folders > playlists > songs in order).
+
+Listens on http://127.0.0.1:8765 and only accepts commands from the Crate extension.
+"""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+VERSION = "1.0.0"
+PORT = int(os.environ.get("CRATE_PORT", "8765"))
+IS_WIN = os.name == "nt"
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+APP_DIR = Path(os.environ.get("APPDATA") or Path.home() / ".config") / "Crate"
+CONFIG_PATH = APP_DIR / "config.json"
+COOKIE_DIR = APP_DIR / "cookies"
+STATE_PATH = APP_DIR / "job.json"
+LOG_PATH = APP_DIR / "helper.log"
+
+DEFAULT_CONFIG = {
+    "outputDir": str(Path.home() / "Music" / "Crate"),
+    "quality": "320",          # "320" CBR, or "0" = best VBR (V0)
+    "linkMode": "hardlink",    # "hardlink" (no extra disk space) or "copy"
+    "saveSongCovers": True,    # also save each song's cover as a .jpg next to the playlist
+    "writeM3U": True,
+    "ffmpegPath": "",
+    "parallel": "auto",        # "auto" (based on your CPU) or 1-6 songs at once
+    "coverSize": "max",        # "max" = Spotify's original artwork (often 1400-2000px), "640" = standard
+    "embedSize": 1000,         # cover size built into each MP3 (keeps files small; saved .jpg stays full size)
+}
+
+MAX_PARALLEL = 6
+
+
+def parallel_count():
+    v = CONFIG.get("parallel", "auto")
+    if str(v).isdigit():
+        return max(1, min(MAX_PARALLEL, int(v)))
+    cores = os.cpu_count() or 2
+    # Downloads are mostly network-bound; ffmpeg encoding uses ~1 core per song.
+    return max(1, min(4, cores // 2))
+
+LIKED_COVER = "https://misc.scdn.co/liked-songs/liked-songs-640.png"
+
+APP_DIR.mkdir(parents=True, exist_ok=True)
+COOKIE_DIR.mkdir(parents=True, exist_ok=True)
+
+_log_lock = threading.Lock()
+
+
+def log(msg):
+    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
+    with _log_lock:
+        try:
+            print(line, flush=True)
+        except Exception:
+            pass
+        try:
+            with open(LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- config ----
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        cfg.update(json.loads(CONFIG_PATH.read_text("utf-8")))
+    except Exception:
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2), "utf-8")
+
+
+CONFIG = load_config()
+
+
+# ------------------------------------------------------------- filenames ----
+_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+
+
+def safe_name(s, max_len=110):
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(s or "")).strip()
+    s = re.sub(r"\s+", " ", s).rstrip(". ")
+    if not s:
+        s = "_"
+    if s.split(".")[0].upper() in _RESERVED:
+        s = "_" + s
+    if len(s) > max_len:
+        s = s[:max_len].rstrip(". ")
+    return s
+
+
+def lp(path):
+    """Long-path-safe string for Windows (deep playlist folders can pass 260 chars)."""
+    p = os.path.abspath(str(path))
+    if IS_WIN and not p.startswith("\\\\?\\"):
+        p = "\\\\?\\" + p
+    return p
+
+
+def mkdirs(path):
+    os.makedirs(lp(path), exist_ok=True)
+
+
+def exists(path):
+    return os.path.exists(lp(path))
+
+
+def place_file(src, dst, mode):
+    """Put src at dst as a hardlink (falls back to copy)."""
+    if exists(dst):
+        try:
+            if os.path.samefile(lp(src), lp(dst)):
+                return
+        except Exception:
+            pass
+        os.remove(lp(dst))
+    if mode == "hardlink":
+        try:
+            os.link(lp(src), lp(dst))
+            return
+        except Exception:
+            pass
+    shutil.copy2(lp(src), lp(dst))
+
+
+def track_id(t):
+    if t.get("id"):
+        return t["id"]
+    key = f"{'|'.join(t.get('artists') or [])}|{t.get('name', '')}|{t.get('durationMs', '')}"
+    return "local_" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+
+
+# ---------------------------------------------------------------- images ----
+_img_lock = threading.Lock()
+
+
+def fetch_image(url, cache_dir):
+    """Downloads an image once and caches it by URL. Returns path or None."""
+    if not url:
+        return None
+    mkdirs(cache_dir)
+    name = hashlib.sha1(url.encode()).hexdigest()[:20] + ".jpg"
+    path = Path(cache_dir) / name
+    with _img_lock:
+        if exists(path) and os.path.getsize(lp(path)) > 0:
+            return path
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 Crate"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                data = r.read()
+            if not data:
+                raise ValueError("empty image")
+            tmp = f"{path}.{threading.get_ident()}.part"
+            with open(lp(tmp), "wb") as f:
+                f.write(data)
+            os.replace(lp(tmp), lp(path))
+            return path
+        except urllib.error.HTTPError as e:
+            if e.code in (400, 403, 404):
+                return None  # this size doesn't exist; caller falls back
+            if attempt == 2:
+                log(f"Image download failed {url}: {e}")
+        except Exception as e:
+            if attempt == 2:
+                log(f"Image download failed {url}: {e}")
+        time.sleep(1 + attempt)
+    return None
+
+
+# Spotify image IDs start with a type + size code, e.g. ab67616d 0000b273 = album art 640px.
+# ab67616d 000082c1 is the original upload (usually 1400-2000px).
+_ALBUM_SIZE = re.compile(r"ab67616d0000[0-9a-f]{4}")
+_IMG_ID = re.compile(r"ab67616d0000[0-9a-f]{4}[0-9a-f]{24}")
+
+
+def _hires(url):
+    return _ALBUM_SIZE.sub("ab67616d000082c1", url) if "i.scdn.co/image/" in url else url
+
+
+def _mosaic_hires(url, cache_dir):
+    """
+    Auto-generated playlist covers are a 2x2 mosaic of 4 album covers, capped at 640px.
+    Rebuild it from the 4 full-size album covers instead (up to 2000px).
+    """
+    ids = _IMG_ID.findall(url)
+    if len(ids) != 4:
+        return None
+    try:
+        from PIL import Image
+    except Exception:
+        return None
+    key = hashlib.sha1(("mosaic:" + "".join(ids)).encode()).hexdigest()[:20]
+    out = Path(cache_dir) / f"{key}_mosaic.jpg"
+    if exists(out):
+        return out
+    tiles = []
+    for i in ids:
+        p = fetch_image(_hires("https://i.scdn.co/image/" + i), cache_dir) or \
+            fetch_image("https://i.scdn.co/image/" + i, cache_dir)
+        if not p:
+            return None
+        tiles.append(Image.open(lp(p)).convert("RGB"))
+    side = min(min(t.size) for t in tiles)
+    side = max(320, min(side, 1000))
+    canvas = Image.new("RGB", (side * 2, side * 2))
+    for n, t in enumerate(tiles):
+        canvas.paste(t.resize((side, side), Image.LANCZOS), ((n % 2) * side, (n // 2) * side))
+    canvas.save(lp(out), "JPEG", quality=93)
+    return out
+
+
+def fetch_cover(url, cache_dir):
+    """Best available version of a Spotify cover; falls back to the original URL."""
+    if not url:
+        return None
+    if CONFIG.get("coverSize", "max") == "max":
+        if "mosaic.scdn.co" in url:
+            p = _mosaic_hires(url, cache_dir)
+            if p:
+                return p
+        big = _hires(url)
+        if big != url:
+            p = fetch_image(big, cache_dir)
+            if p:
+                return p
+    return fetch_image(url, cache_dir)
+
+
+def embed_bytes(cover_path):
+    """Cover for inside the MP3: resized to embedSize so files stay small and every player can read it."""
+    with open(lp(cover_path), "rb") as f:
+        data = f.read()
+    limit = int(CONFIG.get("embedSize") or 0)
+    if not limit:
+        return data
+    try:
+        import io
+        from PIL import Image
+        im = Image.open(io.BytesIO(data))
+        if max(im.size) <= limit and im.format == "JPEG":
+            return data
+        im = im.convert("RGB")
+        im.thumbnail((limit, limit), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=92)
+        return buf.getvalue()
+    except Exception:
+        return data
+
+
+# --------------------------------------------------------------- tagging ----
+def tag_mp3(path, t, cover_path, match):
+    from mutagen.id3 import (APIC, COMM, ID3, TALB, TDRC, TIT2, TPE1, TPE2, TPOS,
+                             TRCK, TSRC, TXXX, ID3NoHeaderError)
+    try:
+        tags = ID3(lp(path))
+    except ID3NoHeaderError:
+        tags = ID3()
+    tags.clear()
+    artists = t.get("artists") or []
+    tags.add(TIT2(encoding=3, text=t.get("name", "")))
+    if artists:
+        tags.add(TPE1(encoding=3, text="; ".join(artists)))
+    if t.get("album"):
+        tags.add(TALB(encoding=3, text=t["album"]))
+    if t.get("albumArtist"):
+        tags.add(TPE2(encoding=3, text=t["albumArtist"]))
+    if t.get("trackNumber"):
+        total = t.get("albumTotalTracks")
+        tags.add(TRCK(encoding=3, text=f"{t['trackNumber']}/{total}" if total else str(t["trackNumber"])))
+    if t.get("discNumber"):
+        tags.add(TPOS(encoding=3, text=str(t["discNumber"])))
+    if t.get("releaseDate"):
+        tags.add(TDRC(encoding=3, text=str(t["releaseDate"])[:10]))
+    if t.get("isrc"):
+        tags.add(TSRC(encoding=3, text=t["isrc"]))
+    if t.get("uri"):
+        tags.add(TXXX(encoding=3, desc="SPOTIFY_URI", text=t["uri"]))
+    if match:
+        tags.add(TXXX(encoding=3, desc="SOURCE_URL", text=match.get("url", "")))
+        tags.add(COMM(encoding=3, lang="eng", desc="Crate",
+                      text=f"Matched from YouTube ({match.get('source')}, score {match.get('score')})"))
+    if cover_path and exists(cover_path):
+        data = embed_bytes(cover_path)
+        mime = "image/png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+        tags.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=data))
+    tags.save(lp(path), v2_version=3)
+
+
+# ------------------------------------------------------------ downloading ----
+def cookie_file_for_download():
+    """Merge the YouTube and YouTube Music cookie files into one for yt-dlp."""
+    parts = []
+    for site in ("youtube", "ytmusic"):
+        p = COOKIE_DIR / f"{site}.txt"
+        if p.exists():
+            body = p.read_text("utf-8").splitlines()
+            parts.extend(l for l in body if l.strip() and not l.startswith("# "))
+    if not parts:
+        return None
+    seen, lines = set(), ["# Netscape HTTP Cookie File"]
+    for l in parts:
+        if l.startswith("# Netscape"):
+            continue
+        cols = l.split("\t")
+        key = (cols[0], cols[5]) if len(cols) >= 7 else l
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(l)
+    merged = COOKIE_DIR / "_merged.txt"
+    merged.write_text("\n".join(lines) + "\n", "utf-8")
+    return str(merged)
+
+
+def download_audio(url, out_base, quality, progress_cb):
+    import yt_dlp
+
+    def hook(d):
+        if d.get("status") == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            if total:
+                progress_cb(min(99, int(d.get("downloaded_bytes", 0) * 100 / total)))
+
+    opts = {
+        "format": "bestaudio/best",
+        "outtmpl": str(out_base) + ".%(ext)s",
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "noplaylist": True,
+        "retries": 5,
+        "fragment_retries": 5,
+        "overwrites": True,
+        "progress_hooks": [hook],
+        "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": quality}],
+    }
+    if CONFIG.get("ffmpegPath"):
+        opts["ffmpeg_location"] = CONFIG["ffmpegPath"]
+    cf = cookie_file_for_download()
+    if cf:
+        opts["cookiefile"] = cf
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.download([url])
+    mp3 = Path(str(out_base) + ".mp3")
+    if not mp3.exists():
+        raise RuntimeError("yt-dlp finished but no MP3 was produced (is ffmpeg installed?)")
+    return mp3
+
+
+# -------------------------------------------------------------------- job ----
+class Job:
+    """
+    One job holds any number of collections (playlists / liked songs / albums).
+    A song that appears in several playlists is downloaded once into _library and
+    hard-linked into each playlist folder with that playlist's track number.
+    """
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.status = "idle"   # idle | running | paused | done | cancelled
+        self.collections = []  # [{key, type, name, folderPath, coverUrl, tracks:[{id, position}]}]
+        self.tracks = {}       # id -> track dict (+ state, match, error, progress)
+        self.order = []        # ids in processing order
+        self.events = []       # recent log lines for the UI
+        self.active = {}       # songs being worked on right now (parallel)
+        self.started_at = None
+        self.finished_at = None
+        self._dirty = False
+        self._last_save = 0
+
+    # -- persistence
+    def to_dict(self):
+        with self.lock:
+            return {"status": self.status, "collections": self.collections, "tracks": self.tracks,
+                    "order": self.order, "startedAt": self.started_at, "finishedAt": self.finished_at}
+
+    def save(self, force=False):
+        if not force and time.time() - self._last_save < 3:
+            self._dirty = True
+            return
+        try:
+            with self.lock:  # parallel workers update tracks; snapshot under the lock
+                for _ in range(3):
+                    try:
+                        text = json.dumps(self.to_dict())
+                        break
+                    except RuntimeError:
+                        time.sleep(0.05)
+                else:
+                    return
+                tmp = str(STATE_PATH) + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(text)
+                os.replace(tmp, STATE_PATH)
+            self._last_save = time.time()
+            self._dirty = False
+        except Exception as e:
+            log(f"Could not save job state: {e}")
+
+    def load(self):
+        try:
+            d = json.loads(STATE_PATH.read_text("utf-8"))
+        except Exception:
+            return
+        self.collections = d.get("collections", [])
+        self.tracks = d.get("tracks", {})
+        self.order = d.get("order", [])
+        self.started_at = d.get("startedAt")
+        self.finished_at = d.get("finishedAt")
+        st = d.get("status", "idle")
+        for t in self.tracks.values():
+            if t.get("state") in ("matching", "downloading", "tagging"):
+                t["state"] = "pending"
+        # Pick up where we left off after a reboot
+        self.status = "running" if st == "running" else st
+        if self.status == "running":
+            log("Resuming the previous job.")
+
+    def event(self, msg):
+        with self.lock:
+            self.events.append({"t": time.time(), "msg": msg})
+            self.events = self.events[-80:]
+        log(msg)
+
+    # -- building
+    def add(self, payload):
+        with self.lock:
+            if self.status in ("done", "cancelled", "idle"):
+                # start fresh, but keep the cache in _library
+                self.collections, self.tracks, self.order = [], {}, []
+                self.started_at, self.finished_at = time.time(), None
+            for c in payload.get("collections", []):
+                key = c.get("key") or f"{c.get('type')}:{c.get('name')}"
+                refs = []
+                for t in c.get("tracks", []):
+                    tid = track_id(t)
+                    if tid not in self.tracks:
+                        rec = {k: v for k, v in t.items() if k != "position"}
+                        rec.update({"id": tid, "state": "pending", "match": None, "error": None, "progress": 0})
+                        self.tracks[tid] = rec
+                        self.order.append(tid)
+                    elif self.tracks[tid]["state"] in ("failed", "skipped"):
+                        self.tracks[tid]["state"] = "pending"
+                    refs.append({"id": tid, "position": t.get("position") or len(refs) + 1})
+                coll = {
+                    "key": key, "type": c.get("type", "playlist"), "name": c.get("name", "Untitled"),
+                    "folderPath": c.get("folderPath") or [], "coverUrl": c.get("coverUrl"),
+                    "description": c.get("description"), "owner": c.get("owner"),
+                    "spotifyUrl": c.get("spotifyUrl"), "totalInSpotify": c.get("totalInSpotify"),
+                    "tracks": refs,
+                }
+                self.collections = [x for x in self.collections if x["key"] != key] + [coll]
+            self.status = "running"
+            self.save(force=True)
+
+    # -- paths
+    def out_dir(self):
+        return Path(CONFIG["outputDir"])
+
+    def lib_dir(self):
+        return self.out_dir() / "_library"
+
+    def collection_dir(self, c):
+        parts = [safe_name(p, 80) for p in c["folderPath"]] + [safe_name(c["name"], 90)]
+        return self.out_dir().joinpath(*parts)
+
+    def track_filename(self, c, ref):
+        t = self.tracks[ref["id"]]
+        width = max(2, len(str(len(c["tracks"]) or 1)), len(str(ref["position"])))
+        artist = (t.get("artists") or ["Unknown Artist"])[0]
+        return f"{str(ref['position']).zfill(width)} - {safe_name(artist, 50)} - {safe_name(t.get('name'), 80)}"
+
+    # -- summary for the UI
+    def summary(self, full=False):
+        with self.lock:
+            counts = {}
+            for t in self.tracks.values():
+                counts[t["state"]] = counts.get(t["state"], 0) + 1
+            total = len(self.tracks)
+            finished = counts.get("done", 0) + counts.get("failed", 0) + counts.get("skipped", 0)
+            out = {
+                "status": self.status, "total": total, "counts": counts,
+                "percent": round(finished * 100 / total, 1) if total else 0,
+                "current": next(iter(self.active.values()), None), "active": list(self.active.values()),
+                "parallel": parallel_count(), "events": self.events[-40:],
+                "collections": [{"key": c["key"], "name": c["name"], "folderPath": c["folderPath"],
+                                 "count": len(c["tracks"])} for c in self.collections],
+                "startedAt": self.started_at, "finishedAt": self.finished_at,
+                "lowConfidence": [self._public(t) for t in self.tracks.values()
+                                  if (t.get("match") or {}).get("confidence") == "low" and t["state"] == "done"][:200],
+                "failed": [self._public(t) for t in self.tracks.values() if t["state"] == "failed"][:200],
+            }
+            if full:
+                out["tracks"] = [self._public(self.tracks[i]) for i in self.order]
+            return out
+
+    @staticmethod
+    def _public(t):
+        m = t.get("match") or {}
+        return {"id": t["id"], "name": t.get("name"), "artists": t.get("artists"), "album": t.get("album"),
+                "state": t["state"], "error": t.get("error"), "progress": t.get("progress", 0),
+                "match": {k: m.get(k) for k in ("url", "title", "channel", "score", "confidence", "source")} if m else None,
+                "alternatives": t.get("alternatives") or []}
+
+
+JOB = Job()
+
+
+# ----------------------------------------------------------------- worker ----
+class Worker(threading.Thread):
+    daemon = True
+
+    def __init__(self):
+        super().__init__(name="crate-worker")
+        self.wake = threading.Event()
+        self.local = threading.local()
+
+    def run(self):
+        while True:
+            self.wake.wait(timeout=2)
+            self.wake.clear()
+            try:
+                if JOB.status == "running":
+                    self.process()
+            except Exception:
+                log("Worker crashed:\n" + traceback.format_exc())
+                time.sleep(3)
+
+    def _matcher(self):
+        if getattr(self.local, "matcher", None) is None:
+            from matcher import Matcher
+            self.local.matcher = Matcher(log=log)
+        return self.local.matcher
+
+    def claim(self):
+        with JOB.lock:
+            tid = next((i for i in JOB.order if JOB.tracks[i]["state"] == "pending"), None)
+            if tid is not None:
+                JOB.tracks[tid]["state"] = "matching"
+            return tid
+
+    def process(self):
+        self.prepare_collections()
+        n = parallel_count()
+        JOB.event(f"Downloading {n} song{'s' if n > 1 else ''} at a time.")
+        with ThreadPoolExecutor(max_workers=MAX_PARALLEL, thread_name_prefix="crate-dl") as pool:
+            running = set()
+            while True:
+                n = parallel_count()  # picks up setting changes mid-job
+                while JOB.status == "running" and len(running) < n:
+                    tid = self.claim()
+                    if tid is None:
+                        break
+                    running.add(pool.submit(self.do_track, tid))
+                if not running:
+                    break
+                _, running = wait(running, timeout=1, return_when=FIRST_COMPLETED)
+        with JOB.lock:
+            still_pending = any(t["state"] == "pending" for t in JOB.tracks.values())
+        if JOB.status == "running" and still_pending:
+            return self.process()  # songs were re-queued (e.g. a fix) while finishing
+        if JOB.status == "running":
+            self.finish_collections()
+            with JOB.lock:
+                JOB.status = "done"
+                JOB.finished_at = time.time()
+                JOB.active.clear()
+            c = JOB.summary()["counts"]
+            JOB.event(f"All done — {c.get('done', 0)} downloaded, {c.get('failed', 0)} failed.")
+            JOB.save(force=True)
+        elif JOB.status == "cancelled":
+            self.finish_collections()
+            JOB.active.clear()
+            JOB.save(force=True)
+
+    def prepare_collections(self):
+        art_dir = JOB.lib_dir() / "_art"
+        for c in list(JOB.collections):
+            d = JOB.collection_dir(c)
+            mkdirs(d)
+            url = c.get("coverUrl") or (LIKED_COVER if c["type"] == "liked" else None)
+            img = fetch_cover(url, art_dir) if url else None
+            if img:
+                place_file(img, d / "cover.jpg", "copy")
+
+    def do_track(self, tid):
+        t = JOB.tracks[tid]
+        label = f"{(t.get('artists') or ['?'])[0]} — {t.get('name')}"
+        lib = JOB.lib_dir()
+        mkdirs(lib)
+        mp3 = lib / f"{safe_name(tid)}.mp3"
+        try:
+            # Already downloaded in an earlier run? Re-use it.
+            if exists(mp3) and t.get("match") and not t.get("forceRedownload"):
+                t["state"] = "done"
+                self.link_everywhere(tid)
+                return
+
+            cur = {"id": tid, "label": label, "stage": "Finding on YouTube", "progress": 0}
+            with JOB.lock:
+                JOB.active[tid] = cur
+            t["state"] = "matching"
+            if t.get("overrideUrl"):
+                match = {"url": t["overrideUrl"], "title": "(picked by you)", "source": "manual",
+                         "score": 100, "confidence": "good"}
+                alts = []
+            else:
+                match, alts = self._matcher().find(t)
+            t["alternatives"] = [{k: a.get(k) for k in ("url", "title", "channel", "duration", "score")} for a in alts]
+            if not match:
+                t["state"] = "failed"
+                t["error"] = "No close match on YouTube"
+                JOB.event(f"✗ No good match: {label}")
+                return
+            t["match"] = {k: match.get(k) for k in ("url", "videoId", "title", "channel", "duration",
+                                                    "score", "confidence", "source")}
+
+            if JOB.status != "running":
+                t["state"] = "pending"
+                return
+
+            t["state"] = "downloading"
+            cur.update(stage="Downloading", progress=0)
+
+            def prog(p):
+                t["progress"] = p
+                cur["progress"] = p
+
+            tmp_base = lib / "_tmp" / safe_name(tid)
+            mkdirs(tmp_base.parent)
+            got = download_audio(match["url"], tmp_base, CONFIG.get("quality", "320"), prog)
+
+            t["state"] = "tagging"
+            cur.update(stage="Tagging", progress=100)
+            cover = fetch_cover(t.get("albumImage"), lib / "_art")
+            tag_mp3(got, t, cover, t["match"])
+            os.replace(lp(got), lp(mp3))
+            t.pop("forceRedownload", None)
+            t["state"] = "done"
+            t["error"] = None
+            t["progress"] = 100
+            flag = " (low confidence — check it)" if match.get("confidence") == "low" else ""
+            JOB.event(f"✓ {label}{flag}")
+            self.link_everywhere(tid)
+        except Exception as e:
+            t["state"] = "failed"
+            t["error"] = str(e).splitlines()[0][:300] if str(e) else e.__class__.__name__
+            JOB.event(f"✗ {label}: {t['error']}")
+            log(traceback.format_exc())
+        finally:
+            with JOB.lock:
+                JOB.active.pop(tid, None)
+            JOB.save()
+
+    def link_everywhere(self, tid):
+        """Place a finished song into every playlist/album folder that contains it."""
+        t = JOB.tracks[tid]
+        src = JOB.lib_dir() / f"{safe_name(tid)}.mp3"
+        mode = CONFIG.get("linkMode", "hardlink")
+        for c in JOB.collections:
+            for ref in c["tracks"]:
+                if ref["id"] != tid:
+                    continue
+                d = JOB.collection_dir(c)
+                mkdirs(d)
+                name = JOB.track_filename(c, ref)
+                place_file(src, d / f"{name}.mp3", mode)
+                if CONFIG.get("saveSongCovers", True) and t.get("albumImage"):
+                    img = fetch_cover(t["albumImage"], JOB.lib_dir() / "_art")
+                    if img:
+                        mkdirs(d / "covers")
+                        place_file(img, d / "covers" / f"{name}.jpg", mode)
+
+    def finish_collections(self):
+        """Write the ordered .m3u8 playlist, playlist.json and the library index."""
+        index = []
+        for c in JOB.collections:
+            d = JOB.collection_dir(c)
+            mkdirs(d)
+            entries, manifest = [], []
+            for ref in sorted(c["tracks"], key=lambda r: r["position"]):
+                t = JOB.tracks.get(ref["id"], {})
+                name = JOB.track_filename(c, ref)
+                done = t.get("state") == "done"
+                manifest.append({
+                    "position": ref["position"], "file": f"{name}.mp3" if done else None,
+                    "cover": f"covers/{name}.jpg" if done and CONFIG.get("saveSongCovers", True) else None,
+                    "title": t.get("name"), "artists": t.get("artists"), "album": t.get("album"),
+                    "durationMs": t.get("durationMs"), "spotifyUri": t.get("uri"), "isrc": t.get("isrc"),
+                    "status": t.get("state"), "error": t.get("error"),
+                    "youtube": (t.get("match") or {}).get("url"),
+                    "matchScore": (t.get("match") or {}).get("score"),
+                })
+                if done:
+                    secs = int((t.get("durationMs") or 0) / 1000) or -1
+                    entries.append(f"#EXTINF:{secs},{', '.join(t.get('artists') or [])} - {t.get('name')}\n{name}.mp3")
+            if CONFIG.get("writeM3U", True):
+                with open(lp(d / f"{safe_name(c['name'], 90)}.m3u8"), "w", encoding="utf-8") as f:
+                    f.write("#EXTM3U\n#PLAYLIST:" + c["name"] + "\n" + "\n".join(entries) + "\n")
+            info = {k: c.get(k) for k in ("name", "type", "folderPath", "description", "owner",
+                                          "spotifyUrl", "coverUrl", "totalInSpotify")}
+            info["cover"] = "cover.jpg" if exists(d / "cover.jpg") else None
+            info["tracks"] = manifest
+            with open(lp(d / "playlist.json"), "w", encoding="utf-8") as f:
+                json.dump(info, f, indent=2, ensure_ascii=False)
+            index.append({"name": c["name"], "type": c["type"], "folderPath": c["folderPath"],
+                          "path": os.path.relpath(str(d), str(JOB.out_dir())),
+                          "tracks": len(c["tracks"])})
+        # Merge with an existing index so separate runs build one library map
+        idx_path = JOB.out_dir() / "library.json"
+        try:
+            old = json.loads(Path(idx_path).read_text("utf-8")).get("collections", [])
+        except Exception:
+            old = []
+        keys = {(i["type"], i["path"]) for i in index}
+        merged = [o for o in old if (o.get("type"), o.get("path")) not in keys] + index
+        with open(lp(idx_path), "w", encoding="utf-8") as f:
+            json.dump({"generatedBy": f"Crate {VERSION}", "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                       "collections": merged}, f, indent=2, ensure_ascii=False)
+
+
+WORKER = Worker()
+
+
+# ------------------------------------------------------------ environment ----
+def environment():
+    def has_mod(m):
+        try:
+            __import__(m)
+            return True
+        except Exception:
+            return False
+
+    ytdlp_ver = None
+    try:
+        import yt_dlp.version
+        ytdlp_ver = yt_dlp.version.__version__
+    except Exception:
+        pass
+    ffmpeg = CONFIG.get("ffmpegPath") or shutil.which("ffmpeg")
+    return {
+        "ok": True, "version": VERSION, "platform": sys.platform,
+        "ffmpeg": bool(ffmpeg), "deno": bool(shutil.which("deno")),
+        "ytdlp": ytdlp_ver, "ytmusicapi": has_mod("ytmusicapi"), "mutagen": has_mod("mutagen"),
+        "outputDir": CONFIG["outputDir"],
+        "cookies": {s: (COOKIE_DIR / f"{s}.txt").exists() for s in ("youtube", "ytmusic")},
+    }
+
+
+# ------------------------------------------------------------------- http ----
+class Handler(BaseHTTPRequestHandler):
+    server_version = "CrateHelper/" + VERSION
+
+    def log_message(self, *a):
+        pass
+
+    def _origin_ok(self):
+        origin = self.headers.get("Origin")
+        return origin is None or origin.startswith("chrome-extension://") or origin.startswith("moz-extension://")
+
+    def _send(self, code, obj):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        origin = self.headers.get("Origin")
+        if origin and self._origin_ok():
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 200 * 1024 * 1024:
+            raise ValueError("Request too large")
+        raw = self.rfile.read(n) if n else b"{}"
+        return json.loads(raw or b"{}")
+
+    def do_OPTIONS(self):
+        if not self._origin_ok():
+            return self._send(403, {"error": "forbidden"})
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin", "*"))
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.end_headers()
+
+    def do_GET(self):
+        if not self._origin_ok():
+            return self._send(403, {"error": "forbidden"})
+        path = self.path.split("?")[0]
+        if path == "/status":
+            return self._send(200, environment())
+        if path == "/settings":
+            return self._send(200, CONFIG)
+        if path == "/job":
+            return self._send(200, JOB.summary(full="full=1" in self.path))
+        return self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        # POSTs must come from the extension: a normal web page can't fake this header.
+        origin = self.headers.get("Origin") or ""
+        if not (origin.startswith("chrome-extension://") or origin.startswith("moz-extension://")):
+            return self._send(403, {"error": "Only the Crate extension can control the helper"})
+        try:
+            body = self._body()
+        except Exception as e:
+            return self._send(400, {"error": str(e)})
+        path = self.path.split("?")[0]
+        try:
+            return self._route(path, body)
+        except Exception as e:
+            log(traceback.format_exc())
+            return self._send(500, {"error": str(e)})
+
+    def _route(self, path, body):
+        if path == "/settings":
+            for k in DEFAULT_CONFIG:
+                if k in body:
+                    CONFIG[k] = body[k]
+            CONFIG["quality"] = "0" if str(CONFIG.get("quality")) == "0" else "320"
+            save_config(CONFIG)
+            return self._send(200, CONFIG)
+
+        if path == "/cookies":
+            site = body.get("site")
+            if site not in ("youtube", "ytmusic"):
+                return self._send(400, {"error": "site must be youtube or ytmusic"})
+            p = COOKIE_DIR / f"{site}.txt"
+            text = body.get("text") or ""
+            if not text.strip():
+                p.unlink(missing_ok=True)
+                return self._send(200, {"ok": True, "cleared": True})
+            if "\t" not in text:
+                return self._send(400, {"error": "Expected Netscape cookies.txt format"})
+            p.write_text(text if text.startswith("# Netscape") else "# Netscape HTTP Cookie File\n" + text, "utf-8")
+            return self._send(200, {"ok": True, "lines": text.count("\n")})
+
+        if path == "/job":
+            if not body.get("collections"):
+                return self._send(400, {"error": "Nothing selected"})
+            if body.get("outputDir"):
+                CONFIG["outputDir"] = body["outputDir"]
+                save_config(CONFIG)
+            JOB.add(body)
+            n = sum(len(c.get("tracks", [])) for c in body["collections"])
+            JOB.event(f"Queued {len(body['collections'])} collection(s), {n} song slots.")
+            WORKER.wake.set()
+            return self._send(200, JOB.summary())
+
+        if path == "/job/pause":
+            with JOB.lock:
+                if JOB.status == "running":
+                    JOB.status = "paused"
+            JOB.event("Paused.")
+            JOB.save(force=True)
+            return self._send(200, JOB.summary())
+
+        if path == "/job/resume":
+            with JOB.lock:
+                if JOB.status in ("paused", "cancelled", "done"):
+                    JOB.status = "running"
+            WORKER.wake.set()
+            JOB.event("Resumed.")
+            return self._send(200, JOB.summary())
+
+        if path == "/job/cancel":
+            with JOB.lock:
+                JOB.status = "cancelled"
+                for t in JOB.tracks.values():
+                    if t["state"] == "pending":
+                        t["state"] = "skipped"
+            JOB.event("Cancelled. Finished songs are kept.")
+            WORKER.wake.set()
+            JOB.save(force=True)
+            return self._send(200, JOB.summary())
+
+        if path == "/job/retry-failed":
+            with JOB.lock:
+                for t in JOB.tracks.values():
+                    if t["state"] in ("failed", "skipped"):
+                        t["state"], t["error"] = "pending", None
+                JOB.status = "running"
+            WORKER.wake.set()
+            return self._send(200, JOB.summary())
+
+        if path == "/job/override":
+            tid, url = body.get("id"), (body.get("url") or "").strip()
+            if tid not in JOB.tracks:
+                return self._send(404, {"error": "Unknown track"})
+            if not re.match(r"^https?://(www\.|music\.|m\.)?(youtube\.com|youtu\.be)/", url):
+                return self._send(400, {"error": "Paste a YouTube or YouTube Music link"})
+            with JOB.lock:
+                t = JOB.tracks[tid]
+                t.update(overrideUrl=url, forceRedownload=True, state="pending", error=None)
+                if JOB.status in ("done", "cancelled", "paused", "idle"):
+                    JOB.status = "running"
+            WORKER.wake.set()
+            return self._send(200, {"ok": True})
+
+        if path == "/job/clear":
+            with JOB.lock:
+                if JOB.status == "running":
+                    return self._send(409, {"error": "Pause or cancel first"})
+                JOB.__init__()
+                JOB.save(force=True)
+            return self._send(200, JOB.summary())
+
+        if path == "/open-folder":
+            target = Path(CONFIG["outputDir"])
+            mkdirs(target)
+            if IS_WIN:
+                os.startfile(str(target))  # noqa
+            elif sys.platform == "darwin":
+                os.system(f'open "{target}"')
+            else:
+                os.system(f'xdg-open "{target}" >/dev/null 2>&1 &')
+            return self._send(200, {"ok": True})
+
+        return self._send(404, {"error": "not found"})
+
+
+def main():
+    JOB.load()
+    WORKER.start()
+    if JOB.status == "running":
+        WORKER.wake.set()
+    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    log(f"Crate helper {VERSION} listening on http://127.0.0.1:{PORT}  (output: {CONFIG['outputDir']})")
+    env = environment()
+    if not env["ffmpeg"]:
+        log("WARNING: ffmpeg not found — MP3 conversion will fail. Run setup.bat.")
+    if not env["deno"]:
+        log("WARNING: Deno not found — recent yt-dlp versions need it for YouTube. Run setup.bat.")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        JOB.save(force=True)
+
+
+if __name__ == "__main__":
+    main()

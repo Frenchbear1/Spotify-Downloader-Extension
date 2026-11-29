@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Crate</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="icons/32.png" />
+  <link rel="stylesheet" href="dashboard.css" />
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><img src="icons/48.png" alt="" /><div><h1>Crate</h1><p>Spotify library → MP3 folders</p></div></div>
+    <div id="helperPill" class="pill off" title="The helper app does the downloading">Helper: checking…</div>
+  </header>
+
+  <div id="helperHelp" class="banner hidden">
+    <b>The Crate helper isn't running.</b> Downloads happen in the helper on your PC, so it keeps going after you close this tab.
+    In the <code>helper</code> folder, run <code>setup.bat</code> once, then <code>start-hidden.vbs</code>
+    (or <code>add-to-startup.bat</code> to start it automatically when you sign in).
+  </div>
+  <div id="envWarn" class="banner warn hidden"></div>
+
+  <main>
+    <!-- 1. Connections -->
+    <section class="card">
+      <h2><span class="step">1</span> Connect accounts</h2>
+      <p class="muted">Crate uses your normal logins. Click "Use Chrome sign-in" if you're logged in here already, or upload a cookies file (.txt or .json) exported from any browser.</p>
+      <div class="conns">
+        <div class="conn" data-site="spotify">
+          <div class="conn-head"><span class="dot"></span><b>Spotify</b><span class="req">required</span></div>
+          <div class="conn-status muted">Not connected</div>
+          <div class="row">
+            <button class="btn" data-act="chrome">Use Chrome sign-in</button>
+            <label class="btn ghost">Upload cookies<input type="file" accept=".txt,.json" hidden data-act="upload" /></label>
+          </div>
+        </div>
+        <div class="conn" data-site="youtube">
+          <div class="conn-head"><span class="dot"></span><b>YouTube</b><span class="opt">optional</span></div>
+          <div class="conn-status muted">Not connected — public videos still work</div>
+          <div class="row">
+            <button class="btn" data-act="chrome">Use Chrome sign-in</button>
+            <label class="btn ghost">Upload cookies<input type="file" accept=".txt,.json" hidden data-act="upload" /></label>
+            <button class="btn link" data-act="clear">Clear</button>
+          </div>
+        </div>
+        <div class="conn" data-site="ytmusic">
+          <div class="conn-head"><span class="dot"></span><b>YouTube Music</b><span class="opt">optional</span></div>
+          <div class="conn-status muted">Not connected — Premium gets higher-quality audio</div>
+          <div class="row">
+            <button class="btn" data-act="chrome">Use Chrome sign-in</button>
+            <label class="btn ghost">Upload cookies<input type="file" accept=".txt,.json" hidden data-act="upload" /></label>
+            <button class="btn link" data-act="clear">Clear</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Library -->
+    <section class="card">
+      <div class="card-head">
+        <h2><span class="step">2</span> Pick what to download</h2>
+        <button id="loadLib" class="btn">Load my library</button>
+      </div>
+      <div id="libStatus" class="muted">Connect Spotify, then load your library.</div>
+      <div id="libTools" class="row hidden">
+        <input id="filter" type="search" placeholder="Filter playlists…" />
+        <button class="btn ghost" id="selAll">Select everything</button>
+        <button class="btn ghost" id="selNone">Clear selection</button>
+      </div>
+      <div id="tree" class="tree"></div>
+    </section>
+
+    <!-- 3. Options -->
+    <section class="card">
+      <h2><span class="step">3</span> Options</h2>
+      <div class="grid">
+        <label>Save to folder<input id="outDir" type="text" spellcheck="false" /></label>
+        <label>MP3 quality
+          <select id="quality"><option value="320">320 kbps (constant)</option><option value="0">Best VBR (V0, smaller)</option></select>
+        </label>
+        <label>Songs in several playlists
+          <select id="linkMode"><option value="hardlink">Hard link (no extra space)</option><option value="copy">Separate copy in each folder</option></select>
+        </label>
+        <label>Songs at once
+          <select id="parallel">
+            <option value="auto">Auto (based on your CPU)</option>
+            <option value="1">1</option><option value="2">2</option><option value="3">3</option>
+            <option value="4">4</option><option value="5">5</option><option value="6">6</option>
+          </select>
+        </label>
+        <label>Cover art
+          <select id="coverSize">
+            <option value="max">Highest available (up to ~2000px)</option>
+            <option value="640">Standard (640px)</option>
+          </select>
+        </label>
+        <label>Cover inside each MP3
+          <select id="embedSize">
+            <option value="1000">1000px (recommended)</option>
+            <option value="0">Full size (bigger files)</option>
+            <option value="600">600px (smallest)</option>
+          </select>
+        </label>
+        <label class="check"><input id="saveSongCovers" type="checkbox" /> Also save each song's cover as a full-size .jpg</label>
+      </div>
+      <div class="row end">
+        <span id="selSummary" class="muted">Nothing selected</span>
+        <button id="start" class="btn primary" disabled>Start downloading</button>
+      </div>
+    </section>
+
+    <!-- 4. Progress -->
+    <section class="card" id="progressCard">
+      <div class="card-head">
+        <h2><span class="step">4</span> Progress</h2>
+        <div class="row">
+          <button class="btn ghost" id="pause">Pause</button>
+          <button class="btn ghost" id="resume">Resume</button>
+          <button class="btn ghost" id="retry">Retry failed</button>
+          <button class="btn ghost" id="cancel">Cancel</button>
+          <button class="btn" id="openFolder">Open folder</button>
+        </div>
+      </div>
+      <div class="bar"><div id="barFill"></div></div>
+      <div id="progText" class="muted">No downloads yet.</div>
+      <div id="current" class="current"></div>
+      <div class="cols">
+        <div><h3>Activity</h3><ul id="events" class="events"></ul></div>
+        <div><h3>Needs a look <span class="muted small">(paste a YouTube link to fix)</span></h3><ul id="issues" class="issues"></ul></div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="dashboard.js"></script>
+</body>
+</html>
