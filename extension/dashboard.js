@@ -489,25 +489,35 @@ $("#start").addEventListener("click", async () => {
   const btn = $("#start");
   btn.disabled = true;
   try {
-    const collections = [];
-    let i = 0;
-    for (const [key, s] of state.sel) {
-      const n = state.nodes.get(key);
-      i++;
-      btn.textContent = `Reading ${i}/${state.sel.size}: ${n.name.slice(0, 30)}…`;
-      const all = await loadTracks(key);
-      const tracks = s.all ? all : all.filter((t) => s.pos.has(t.position));
-      if (!tracks.length) continue;
-      let cover = n.image;
-      if (n.type === "playlist" && !cover) { try { cover = (await sp.playlistDetails(n.id)).image; } catch {} }
-      collections.push({
-        key, type: n.type, name: n.name, folderPath: n.folderPath, coverUrl: cover || null,
-        description: n.description || null, owner: n.owner || null, spotifyUrl: n.url || null,
-        totalInSpotify: all.length, tracks,
-      });
-    }
+    // Read the selected playlists from Spotify 4 at a time (Spotify's pacing still applies)
+    const picked = [...state.sel.entries()];
+    const collections = new Array(picked.length);
+    let next = 0, finished = 0, songs = 0;
+    const progress = () => (btn.textContent = `Reading from Spotify… ${finished} of ${picked.length} (${songs.toLocaleString()} songs)`);
+    progress();
+    const worker = async () => {
+      while (next < picked.length) {
+        const idx = next++;
+        const [key, s] = picked[idx];
+        const n = state.nodes.get(key);
+        const all = await loadTracks(key);
+        const tracks = s.all ? all : all.filter((t) => s.pos.has(t.position));
+        let cover = n.image;
+        if (n.type === "playlist" && !cover) { try { cover = (await sp.playlistDetails(n.id)).image; } catch {} }
+        if (tracks.length) collections[idx] = {
+          key, type: n.type, name: n.name, folderPath: n.folderPath, coverUrl: cover || null,
+          description: n.description || null, owner: n.owner || null, spotifyUrl: n.url || null,
+          totalInSpotify: all.length, tracks,
+        };
+        finished++;
+        songs += tracks.length;
+        progress();
+      }
+    };
+    await Promise.all([worker(), worker(), worker(), worker()]);
+    const ready = collections.filter(Boolean); // keep your selection's order
     btn.textContent = "Sending to helper…";
-    await helper("/job", { collections, outputDir: $("#outDir").value.trim() || undefined });
+    await helper("/job", { collections: ready, outputDir: $("#outDir").value.trim() || undefined });
     $("#progressCard").scrollIntoView({ behavior: "smooth" });
     pollJob();
   } catch (e) {
@@ -535,7 +545,7 @@ async function pollJob() {
   try { s = await helper("/job"); } catch { return; }
   const c = s.counts || {};
   $("#barFill").style.width = `${s.percent || 0}%`;
-  const labels = { idle: "Idle", running: "Downloading", paused: "Paused", done: "Finished", cancelled: "Cancelled" };
+  const labels = { idle: "Idle", running: $("#downloadMp3").checked ? "Downloading" : "Saving info", paused: "Paused", done: "Finished", cancelled: "Cancelled" };
   $("#progText").textContent = s.total
     ? `${labels[s.status] || s.status} · ${c.done || 0} done, ${c.failed || 0} failed, ${(c.pending || 0) + (c.matching || 0) + (c.downloading || 0) + (c.tagging || 0)} to go · ${s.total} unique songs in ${s.collections.length} collections`
     : "No downloads yet.";

@@ -22,7 +22,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 PORT = int(os.environ.get("CRATE_PORT", "8765"))
 IS_WIN = os.name == "nt"
 
@@ -123,12 +123,22 @@ def log(msg):
 
 
 # ---------------------------------------------------------------- config ----
+CONFIG_VERSION = 2
+
+
 def load_config():
     cfg = dict(DEFAULT_CONFIG)
+    saved = {}
     try:
-        cfg.update(json.loads(CONFIG_PATH.read_text("utf-8")))
+        saved = json.loads(CONFIG_PATH.read_text("utf-8"))
+        cfg.update(saved)
     except Exception:
         pass
+    # Settings saved by older versions stored the old 1000px default for the cover inside
+    # each MP3 even if it was never picked; move that to the new sharper default once.
+    if saved and saved.get("configVersion", 1) < 2 and saved.get("embedSize") == 1000:
+        cfg["embedSize"] = DEFAULT_CONFIG["embedSize"]
+    cfg["configVersion"] = CONFIG_VERSION
     return cfg
 
 
@@ -431,6 +441,8 @@ class Job:
         self.order = []        # ids in processing order
         self.events = []       # recent log lines for the UI
         self.active = {}       # songs being worked on right now (parallel)
+        self.refs = {}         # track id -> [(collection, slot)]: where each song goes, built once
+        self.cursor = 0        # where to look for the next pending song
         self.started_at = None
         self.finished_at = None
         self._dirty = False
@@ -479,6 +491,7 @@ class Job:
         for t in self.tracks.values():
             if t.get("state") in ("matching", "downloading", "tagging"):
                 t["state"] = "pending"
+        self.rebuild_refs()
         # Pick up where we left off after a reboot
         self.status = "running" if st == "running" else st
         if self.status == "running":
@@ -519,7 +532,16 @@ class Job:
                 }
                 self.collections = [x for x in self.collections if x["key"] != key] + [coll]
             self.status = "running"
+            self.rebuild_refs()
             self.save(force=True)
+
+    def rebuild_refs(self):
+        refs = {}
+        for c in self.collections:
+            for ref in c["tracks"]:
+                refs.setdefault(ref["id"], []).append((c, ref))
+        self.refs = refs
+        self.cursor = 0
 
     # -- paths
     def out_dir(self):
@@ -602,15 +624,26 @@ class Worker(threading.Thread):
 
     def claim(self):
         with JOB.lock:
-            tid = next((i for i in JOB.order if JOB.tracks[i]["state"] == "pending"), None)
-            if tid is not None:
-                JOB.tracks[tid]["state"] = "matching"
-            return tid
+            order, n = JOB.order, len(JOB.order)
+            for _ in range(2):  # from the cursor to the end, then once more from the top
+                while JOB.cursor < n:
+                    tid = order[JOB.cursor]
+                    JOB.cursor += 1
+                    if JOB.tracks[tid]["state"] == "pending":
+                        JOB.tracks[tid]["state"] = "matching"
+                        return tid
+                JOB.cursor = 0
+                if not any(t["state"] == "pending" for t in JOB.tracks.values()):
+                    break
+            return None
 
     def process(self):
         self.prepare_collections()
+        if not CONFIG.get("downloadMp3", True):
+            self.info_only_batch()
         n = parallel_count()
-        JOB.event(f"Downloading {n} song{'s' if n > 1 else ''} at a time.")
+        if CONFIG.get("downloadMp3", True):
+            JOB.event(f"Downloading {n} song{'s' if n > 1 else ''} at a time.")
         with ThreadPoolExecutor(max_workers=MAX_PARALLEL, thread_name_prefix="crate-dl") as pool:
             running = set()
             while True:
@@ -642,16 +675,69 @@ class Worker(threading.Thread):
             JOB.save(force=True)
 
     def prepare_collections(self):
+        """Make every playlist folder and fetch the playlist covers, many at once."""
         art_dir = JOB.lib_dir() / "_art"
-        for c in list(JOB.collections):
-            d = JOB.collection_dir(c)
-            mkdirs(d)
-            if not CONFIG.get("savePlaylistCovers", True):
-                continue
+        colls = list(JOB.collections)
+        for c in colls:
+            mkdirs(JOB.collection_dir(c))
+        if not CONFIG.get("savePlaylistCovers", True):
+            return
+
+        def one(c):
             url = c.get("coverUrl") or (LIKED_COVER if c["type"] == "liked" else None)
             img = fetch_cover(url, art_dir) if url else None
             if img:
-                place_file(img, d / "cover.jpg", "copy")
+                place_file(img, JOB.collection_dir(c) / "cover.jpg", "copy")
+
+        with ThreadPoolExecutor(max_workers=12, thread_name_prefix="crate-pc") as pool:
+            for i, _ in enumerate(pool.map(one, colls), 1):
+                with JOB.lock:
+                    JOB.active["_pc"] = {"id": "_pc", "label": f"{i} of {len(colls)}", "stage": "Playlist covers",
+                                         "progress": int(i * 100 / max(1, len(colls)))}
+        with JOB.lock:
+            JOB.active.pop("_pc", None)
+
+    def info_only_batch(self):
+        """
+        Info only (no MP3s): nothing to download per song, so do everything in one pass:
+        fetch each album cover once (many at a time), then place covers, then finalize once.
+        """
+        with JOB.lock:
+            todo = [i for i in JOB.order if JOB.tracks[i]["state"] == "pending" and not JOB.tracks[i].get("forceRedownload")]
+        if not todo:
+            return
+        art = JOB.lib_dir() / "_art"
+        want_covers = CONFIG.get("saveSongCovers", True)
+        if want_covers:
+            urls = list({JOB.tracks[i]["albumImage"]: 1 for i in todo if JOB.tracks[i].get("albumImage")})
+            done = 0
+            with ThreadPoolExecutor(max_workers=16, thread_name_prefix="crate-cv") as pool:
+                for _ in pool.map(lambda u: fetch_cover(u, art), urls):
+                    done += 1
+                    if done % 10 == 0 or done == len(urls):
+                        with JOB.lock:
+                            JOB.active["_cv"] = {"id": "_cv", "label": f"{done} of {len(urls)} albums", "stage": "Song covers",
+                                                 "progress": int(done * 100 / max(1, len(urls)))}
+                    if JOB.status != "running":
+                        break
+            with JOB.lock:
+                JOB.active.pop("_cv", None)
+            if JOB.status != "running":
+                return
+        with JOB.lock:
+            for i in todo:
+                JOB.tracks[i]["state"], JOB.tracks[i]["error"] = "done", None
+        if want_covers:
+            for n, i in enumerate(todo, 1):
+                self.link_everywhere(i)
+                if n % 200 == 0:
+                    with JOB.lock:
+                        JOB.active["_pl"] = {"id": "_pl", "label": f"{n} of {len(todo)} songs", "stage": "Placing covers",
+                                             "progress": int(n * 100 / len(todo))}
+            with JOB.lock:
+                JOB.active.pop("_pl", None)
+        JOB.event(f"Saved info for {len(todo)} songs{' with covers' if want_covers else ''}.")
+        JOB.save(force=True)
 
     def do_track(self, tid):
         t = JOB.tracks[tid]
@@ -733,24 +819,30 @@ class Worker(threading.Thread):
             JOB.save()
 
     def link_everywhere(self, tid):
-        """Place a finished song into every playlist/album folder that contains it."""
+        """Place a finished song (and its cover) into every playlist/album folder that has it."""
         t = JOB.tracks[tid]
         src = JOB.lib_dir() / f"{safe_name(tid)}.mp3"
+        have_mp3 = exists(src)
         mode = CONFIG.get("linkMode", "hardlink")
-        for c in JOB.collections:
-            for ref in c["tracks"]:
-                if ref["id"] != tid:
-                    continue
-                d = JOB.collection_dir(c)
-                mkdirs(d)
-                name = JOB.track_filename(c, ref)
-                if exists(src):
-                    place_file(src, d / f"{name}.mp3", mode)
-                if CONFIG.get("saveSongCovers", True) and t.get("albumImage"):
-                    img = fetch_cover(t["albumImage"], JOB.lib_dir() / "_art")
-                    if img:
-                        mkdirs(d / "covers")
-                        place_file(img, d / "covers" / f"{name}.jpg", mode)
+        img = None
+        if CONFIG.get("saveSongCovers", True) and t.get("albumImage"):
+            img = fetch_cover(t["albumImage"], JOB.lib_dir() / "_art")
+        for c, ref in JOB.refs.get(tid, []):
+            d = JOB.collection_dir(c)
+            name = JOB.track_filename(c, ref)
+            if have_mp3:
+                self._mkdir_once(d)
+                place_file(src, d / f"{name}.mp3", mode)
+            if img:
+                self._mkdir_once(d / "covers")
+                place_file(img, d / "covers" / f"{name}.jpg", mode)
+
+    def _mkdir_once(self, d):
+        made = self.__dict__.setdefault("_made", set())
+        key = str(d)
+        if key not in made:
+            mkdirs(d)
+            made.add(key)
 
     def finish_collections(self):
         """
@@ -765,11 +857,18 @@ class Worker(threading.Thread):
             mkdirs(d)
             rel_dir = os.path.relpath(str(d), str(out)).replace("\\", "/")
             entries, manifest = [], []
+
+            def listing(folder):
+                try:
+                    return {e.name for e in os.scandir(lp(folder))}
+                except OSError:
+                    return set()
+            here, here_covers = listing(d), listing(d / "covers")
             for ref in sorted(c["tracks"], key=lambda r: r["position"]):
                 t = JOB.tracks.get(ref["id"], {})
                 name = JOB.track_filename(c, ref)
-                has_mp3 = exists(d / f"{name}.mp3")
-                has_cover = exists(d / "covers" / f"{name}.jpg")
+                has_mp3 = f"{name}.mp3" in here
+                has_cover = f"{name}.jpg" in here_covers
                 manifest.append({
                     "position": ref["position"],
                     "title": t.get("name"), "artists": t.get("artists"), "album": t.get("album"),
@@ -1009,6 +1108,7 @@ class Handler(BaseHTTPRequestHandler):
             for k in DEFAULT_CONFIG:
                 if k in body:
                     CONFIG[k] = body[k]
+            CONFIG["configVersion"] = CONFIG_VERSION
             CONFIG["quality"] = "0" if str(CONFIG.get("quality")) == "0" else "320"
             save_config(CONFIG)
             return self._send(200, CONFIG)
@@ -1071,6 +1171,7 @@ class Handler(BaseHTTPRequestHandler):
                 for t in JOB.tracks.values():
                     if t["state"] in ("failed", "skipped"):
                         t["state"], t["error"] = "pending", None
+                JOB.cursor = 0
                 JOB.status = "running"
             WORKER.wake.set()
             return self._send(200, JOB.summary())
@@ -1084,6 +1185,7 @@ class Handler(BaseHTTPRequestHandler):
             with JOB.lock:
                 t = JOB.tracks[tid]
                 t.update(overrideUrl=url, forceRedownload=True, state="pending", error=None)
+                JOB.cursor = 0
                 if JOB.status in ("done", "cancelled", "paused", "idle"):
                     JOB.status = "running"
             WORKER.wake.set()
