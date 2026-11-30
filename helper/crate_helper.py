@@ -22,7 +22,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 PORT = int(os.environ.get("CRATE_PORT", "8765"))
 IS_WIN = os.name == "nt"
 
@@ -89,7 +89,7 @@ DEFAULT_CONFIG = {
     "daBarre": False,          # also send the result to Da Barre (Exportify-style zip in Downloads + crate-library.json)
 }
 
-MAX_PARALLEL = 6
+MAX_PARALLEL = 20
 
 
 def parallel_count():
@@ -425,6 +425,106 @@ def download_audio(url, out_base, quality, progress_cb):
     return mp3
 
 
+# --------------------------------------------------------- info-only layout ----
+def compact():
+    """Info only (no MP3s): one crate-library.json + one covers folder, no per-playlist folders."""
+    return not CONFIG.get("downloadMp3", True)
+
+
+def cover_file_name(url):
+    last = url.rstrip("/").rsplit("/", 1)[-1]
+    clean = re.sub(r"[^A-Za-z0-9]", "", last)
+    if not clean or len(clean) > 48:  # mosaics are 4 IDs glued together
+        clean = hashlib.sha1(url.encode()).hexdigest()[:24]
+    return clean + ".jpg"
+
+
+# -------------------------------------------------------------------- eta ----
+class Eta:
+    """
+    Time-left estimate from the speed you're actually getting right now.
+
+    - Speed = finished work in the recent window (last ~4 min or last 80 items, whichever
+      is shorter), measured from just before the window to now, so a pause or a burst of
+      parallel finishes shows up quickly but one odd song doesn't swing it.
+    - Work already in progress counts (a song 60% downloaded is 0.6 done).
+    - The shown estimate is smoothed so it doesn't jump around every second.
+    """
+
+    def __init__(self):
+        from collections import deque
+        self.done = deque(maxlen=400)   # timestamps of finished items
+        self.durations = deque(maxlen=60)  # how long recent songs took, start to finish
+        self.started = None
+        self.shown = None
+        self.shown_at = None
+
+    def reset(self):
+        self.done.clear()
+        self.started = time.time()
+        self.shown = None
+        self.shown_at = None
+
+    def smooth(self, raw):
+        now = time.time()
+        if self.shown is None or abs(raw - self.shown) > 0.25 * max(self.shown, 5):
+            self.shown = raw
+        else:
+            dt = now - (self.shown_at or now)
+            k = min(1.0, dt / 5.0)
+            self.shown = (1 - k) * max(0.0, self.shown - dt) + k * raw
+        self.shown_at = now
+        return self.shown
+
+    def typical(self):
+        """typical seconds per song (trimmed mean of the recent ones), or None"""
+        d = sorted(self.durations)
+        if len(d) < 3:
+            return None
+        cut = len(d) // 10
+        d = d[cut:len(d) - cut] or d
+        return sum(d) / len(d)
+
+    def tick(self, n=1):
+        now = time.time()
+        for _ in range(n):
+            self.done.append(now)
+
+    def rate(self):
+        """items per second, or None until there's enough to measure"""
+        now = time.time()
+        recent = [t for t in self.done if now - t <= 240][-80:]
+        if len(recent) < 3:
+            return None
+        idx = len(self.done) - len(recent)
+        if idx > 0:
+            start = self.done[idx - 1]
+        else:
+            # No finish before the window: don't count the warm-up when nothing could finish yet.
+            # Start one typical gap before the first finish instead.
+            gap = (recent[-1] - recent[0]) / (len(recent) - 1)
+            start = recent[0] - gap
+        span = max(now - start, 1.0)
+        return len(recent) / span
+
+    def estimate(self, remaining, partial=0.0):
+        r = self.rate()
+        if r is None or remaining <= 0:
+            self.shown = None if remaining > 0 else 0
+            return self.shown, r
+        raw = max(0.0, (remaining - partial) / r)
+        now = time.time()
+        if self.shown is None or abs(raw - self.shown) > 0.25 * max(self.shown, 5):
+            self.shown = raw            # big change (e.g. paused, slots changed): follow at once
+        else:
+            # smooth over ~5 s of wall time, and count down between updates
+            dt = now - (self.shown_at or now)
+            k = min(1.0, dt / 5.0)
+            self.shown = (1 - k) * max(0.0, self.shown - dt) + k * raw
+        self.shown_at = now
+        return self.shown, r
+
+
 # -------------------------------------------------------------------- job ----
 class Job:
     """
@@ -443,6 +543,8 @@ class Job:
         self.active = {}       # songs being worked on right now (parallel)
         self.refs = {}         # track id -> [(collection, slot)]: where each song goes, built once
         self.cursor = 0        # where to look for the next pending song
+        self.eta = Eta()       # songs
+        self.stage = None      # {"name", "done", "total", "eta": Eta} for batch steps (covers)
         self.started_at = None
         self.finished_at = None
         self._dirty = False
@@ -571,6 +673,7 @@ class Job:
             out = {
                 "status": self.status, "total": total, "counts": counts,
                 "percent": round(finished * 100 / total, 1) if total else 0,
+                **self._eta_fields(total - finished),
                 "current": next(iter(self.active.values()), None), "active": list(self.active.values()),
                 "parallel": parallel_count(), "events": self.events[-40:],
                 "collections": [{"key": c["key"], "name": c["name"], "folderPath": c["folderPath"],
@@ -583,6 +686,47 @@ class Job:
             if full:
                 out["tracks"] = [self._public(self.tracks[i]) for i in self.order]
             return out
+
+    def _eta_fields(self, remaining):
+        """Seconds left + speed, for the whole job or the current batch step."""
+        if self.status != "running":
+            return {"eta": None, "speed": None, "speedUnit": None}
+        if self.stage:
+            st = self.stage
+            secs, r = st["eta"].estimate(st["total"] - st["done"])
+            return {"eta": secs, "speed": r * 60 if r else None, "speedUnit": st["unit"], "stage": st["name"],
+                    "stageDone": st["done"], "stageTotal": st["total"]}
+        weights = {"matching": 0.1, "tagging": 0.92}
+        now = time.time()
+        songs = [a for a in self.active.values() if not a.get("id", "").startswith("_")]
+        fracs = []
+        for a in songs:
+            stage = (self.tracks.get(a["id"]) or {}).get("state")
+            fracs.append((0.1 + 0.8 * (a.get("progress", 0) / 100) if stage == "downloading" else weights.get(stage, 0),
+                          now - a.get("t0", now)))
+        r = self.eta.rate()
+        partial = sum(f for f, _ in fracs)
+        if r is None:  # still measuring
+            return {"eta": None, "speed": None, "speedUnit": "songs"}
+        slots = max(1, parallel_count())
+        # 1) overall speed: what's left / songs per second right now
+        thr = max(0.0, (remaining - partial) / r)
+        # 2) the finish: the last songs can't use all the slots, so lay what's left onto
+        #    the slots with a typical song time taken from the real speed (slots / speed)
+        import heapq
+        avg = max(slots / r, self.eta.typical() or 0)
+        free = [avg * (1 - f) for f, _ in fracs][:slots]
+        free += [0.0] * (slots - len(free))
+        queued = max(0, remaining - len(fracs))
+        if queued > 5000:
+            sched = queued * avg / slots + sum(free) / slots
+        else:
+            heapq.heapify(free)
+            for _ in range(queued):
+                heapq.heappush(free, heapq.heappop(free) + avg)
+            sched = max(free) if free else 0.0
+        raw = max(thr, sched)
+        return {"eta": self.eta.smooth(raw), "speed": r * 60, "speedUnit": "songs"}
 
     @staticmethod
     def _public(t):
@@ -638,6 +782,7 @@ class Worker(threading.Thread):
             return None
 
     def process(self):
+        JOB.eta.reset()
         self.prepare_collections()
         if not CONFIG.get("downloadMp3", True):
             self.info_only_batch()
@@ -676,70 +821,95 @@ class Worker(threading.Thread):
 
     def prepare_collections(self):
         """Make every playlist folder and fetch the playlist covers, many at once."""
-        art_dir = JOB.lib_dir() / "_art"
+        small = compact()
+        art_dir = (APP_DIR / "art") if small else JOB.lib_dir() / "_art"
         colls = list(JOB.collections)
-        for c in colls:
-            mkdirs(JOB.collection_dir(c))
+        if not small:
+            for c in colls:
+                mkdirs(JOB.collection_dir(c))
         if not CONFIG.get("savePlaylistCovers", True):
             return
+        out_covers = JOB.out_dir() / "covers" / "playlists"
+        if small:
+            mkdirs(out_covers)
 
         def one(c):
             url = c.get("coverUrl") or (LIKED_COVER if c["type"] == "liked" else None)
             img = fetch_cover(url, art_dir) if url else None
-            if img:
+            if img and small:
+                cid = c["key"].split(":")[-1]
+                name = f"{safe_name(c['type'], 20)}-{safe_name(cid, 60)}.jpg"
+                place_file(img, out_covers / name, "hardlink")
+                c["coverFile"] = f"covers/playlists/{name}"
+            elif img:
                 place_file(img, JOB.collection_dir(c) / "cover.jpg", "copy")
+            with JOB.lock:
+                JOB.stage["done"] += 1
+            JOB.stage["eta"].tick()
 
-        with ThreadPoolExecutor(max_workers=12, thread_name_prefix="crate-pc") as pool:
-            for i, _ in enumerate(pool.map(one, colls), 1):
-                with JOB.lock:
-                    JOB.active["_pc"] = {"id": "_pc", "label": f"{i} of {len(colls)}", "stage": "Playlist covers",
-                                         "progress": int(i * 100 / max(1, len(colls)))}
-        with JOB.lock:
-            JOB.active.pop("_pc", None)
+        e = Eta(); e.reset()
+        JOB.stage = {"name": "Playlist covers", "unit": "covers", "done": 0, "total": len(colls), "eta": e}
+        try:
+            with ThreadPoolExecutor(max_workers=max(12, parallel_count()), thread_name_prefix="crate-pc") as pool:
+                list(pool.map(one, colls))
+        finally:
+            JOB.stage = None
 
     def info_only_batch(self):
         """
         Info only (no MP3s): nothing to download per song, so do everything in one pass:
-        fetch each album cover once (many at a time), then place covers, then finalize once.
+        fetch each album cover once (many at a time), put it in covers/songs once, finalize once.
         """
         with JOB.lock:
             todo = [i for i in JOB.order if JOB.tracks[i]["state"] == "pending" and not JOB.tracks[i].get("forceRedownload")]
         if not todo:
             return
-        art = JOB.lib_dir() / "_art"
+        small = compact()
+        art = (APP_DIR / "art") if small else JOB.lib_dir() / "_art"
         want_covers = CONFIG.get("saveSongCovers", True)
+        placed = {}
         if want_covers:
             urls = list({JOB.tracks[i]["albumImage"]: 1 for i in todo if JOB.tracks[i].get("albumImage")})
-            done = 0
-            with ThreadPoolExecutor(max_workers=16, thread_name_prefix="crate-cv") as pool:
-                for _ in pool.map(lambda u: fetch_cover(u, art), urls):
-                    done += 1
-                    if done % 10 == 0 or done == len(urls):
-                        with JOB.lock:
-                            JOB.active["_cv"] = {"id": "_cv", "label": f"{done} of {len(urls)} albums", "stage": "Song covers",
-                                                 "progress": int(done * 100 / max(1, len(urls)))}
-                    if JOB.status != "running":
-                        break
-            with JOB.lock:
-                JOB.active.pop("_cv", None)
+            songs_dir = JOB.out_dir() / "covers" / "songs"
+            if small:
+                mkdirs(songs_dir)
+            e = Eta(); e.reset()
+            JOB.stage = {"name": "Song covers", "unit": "covers", "done": 0, "total": len(urls), "eta": e}
+
+            def one(u):
+                img = fetch_cover(u, art)
+                if img and small:
+                    name = cover_file_name(u)
+                    place_file(img, songs_dir / name, "hardlink")
+                    placed[u] = f"covers/songs/{name}"
+                with JOB.lock:
+                    JOB.stage["done"] += 1
+                e.tick()
+
+            try:
+                with ThreadPoolExecutor(max_workers=max(16, parallel_count()), thread_name_prefix="crate-cv") as pool:
+                    for _ in pool.map(one, urls):
+                        if JOB.status != "running":
+                            break
+            finally:
+                JOB.stage = None
             if JOB.status != "running":
                 return
         with JOB.lock:
             for i in todo:
-                JOB.tracks[i]["state"], JOB.tracks[i]["error"] = "done", None
-        if want_covers:
-            for n, i in enumerate(todo, 1):
+                t = JOB.tracks[i]
+                t["state"], t["error"] = "done", None
+                if t.get("albumImage") in placed:
+                    t["coverFile"] = placed[t["albumImage"]]
+        if want_covers and not small:
+            for i in todo:
                 self.link_everywhere(i)
-                if n % 200 == 0:
-                    with JOB.lock:
-                        JOB.active["_pl"] = {"id": "_pl", "label": f"{n} of {len(todo)} songs", "stage": "Placing covers",
-                                             "progress": int(n * 100 / len(todo))}
-            with JOB.lock:
-                JOB.active.pop("_pl", None)
-        JOB.event(f"Saved info for {len(todo)} songs{' with covers' if want_covers else ''}.")
+        JOB.eta.tick(len(todo))
+        JOB.event(f"Saved info for {len(todo)} songs{f' and {len(placed)} covers' if placed else ''}.")
         JOB.save(force=True)
 
     def do_track(self, tid):
+        started_at = time.time()
         t = JOB.tracks[tid]
         label = f"{(t.get('artists') or ['?'])[0]} — {t.get('name')}"
         lib = JOB.lib_dir()
@@ -762,7 +932,7 @@ class Worker(threading.Thread):
                 self.link_everywhere(tid)
                 return
 
-            cur = {"id": tid, "label": label, "stage": "Finding on YouTube", "progress": 0}
+            cur = {"id": tid, "label": label, "stage": "Finding on YouTube", "progress": 0, "t0": time.time()}
             with JOB.lock:
                 JOB.active[tid] = cur
             t["state"] = "matching"
@@ -816,6 +986,10 @@ class Worker(threading.Thread):
         finally:
             with JOB.lock:
                 JOB.active.pop(tid, None)
+            if t.get("state") in ("done", "failed"):
+                JOB.eta.tick()
+                if t.get("state") == "done" and started_at:
+                    JOB.eta.durations.append(time.time() - started_at)
             JOB.save()
 
     def link_everywhere(self, tid):
@@ -850,6 +1024,8 @@ class Worker(threading.Thread):
         and at the top of the output folder library.json (index) + crate-library.json (everything,
         with folders, order, cover paths). Optionally hands the result to Da Barre.
         """
+        if compact():
+            return self.finish_compact()
         out = JOB.out_dir()
         index, full = [], []
         for c in JOB.collections:
@@ -928,6 +1104,56 @@ class Worker(threading.Thread):
         }
         with open(lp(lib_path), "w", encoding="utf-8") as f:
             json.dump(crate_lib, f, indent=2, ensure_ascii=False)
+        if CONFIG.get("daBarre"):
+            try:
+                send_to_dabarre(crate_lib, lib_path)
+            except Exception as e:
+                JOB.event(f"Couldn't send to Da Barre: {e}")
+
+
+    def finish_compact(self):
+        """Info only: write everything into one crate-library.json next to the covers folder."""
+        out = JOB.out_dir()
+        mkdirs(out)
+        full = []
+        for c in JOB.collections:
+            tracks = []
+            for ref in sorted(c["tracks"], key=lambda r: r["position"]):
+                t = JOB.tracks.get(ref["id"], {})
+                tracks.append({
+                    "position": ref["position"],
+                    "title": t.get("name"), "artists": t.get("artists"), "album": t.get("album"),
+                    "albumArtist": t.get("albumArtist"), "durationMs": t.get("durationMs"),
+                    "trackNumber": t.get("trackNumber"), "discNumber": t.get("discNumber"),
+                    "releaseDate": t.get("releaseDate"), "explicit": t.get("explicit"),
+                    "isrc": t.get("isrc"), "spotifyUri": t.get("uri"), "addedAt": t.get("addedAt"),
+                    "isLocal": t.get("isLocal"), "file": None,
+                    "cover": t.get("coverFile"),
+                    "coverUrl": _hires(t["albumImage"]) if t.get("albumImage") else None,
+                    "status": t.get("state"),
+                })
+            info = {k: c.get(k) for k in ("key", "name", "type", "folderPath", "description", "owner",
+                                          "spotifyUrl", "coverUrl", "totalInSpotify")}
+            info.update(path=None, cover=c.get("coverFile"), tracks=tracks)
+            full.append(info)
+        lib_path = out / "crate-library.json"
+        try:
+            old = json.loads(Path(lib_path).read_text("utf-8")).get("collections", [])
+        except Exception:
+            old = []
+        keys = {c["key"] for c in full}
+        coll = [o for o in old if o.get("key") not in keys] + full
+        crate_lib = {
+            "format": "crate-library", "version": 1, "layout": "single-file",
+            "generatedBy": f"Crate {VERSION}", "updated": time.strftime("%Y-%m-%d %H:%M:%S"), "root": str(out),
+            "includes": {"mp3": False, "songCovers": bool(CONFIG.get("saveSongCovers", True)),
+                         "playlistCovers": bool(CONFIG.get("savePlaylistCovers", True))},
+            "collections": coll,
+        }
+        tmp = Path(str(lib_path) + ".tmp")
+        with open(lp(tmp), "w", encoding="utf-8") as f:
+            json.dump(crate_lib, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(lp(tmp), lp(lib_path))
         if CONFIG.get("daBarre"):
             try:
                 send_to_dabarre(crate_lib, lib_path)

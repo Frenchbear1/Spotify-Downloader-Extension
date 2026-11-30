@@ -4,6 +4,20 @@ import { parseCookieFile, toNetscape, filterDomain, installIntoChrome, chromeCoo
 const HELPER = "http://127.0.0.1:8765";
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+function fmtLeft(sec) {
+  if (sec == null) return "estimating…";
+  sec = Math.max(0, Math.round(sec));
+  if (sec < 10) return "a few seconds left";
+  if (sec < 60) return `${sec}s left`;
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s2 = sec % 60;
+  if (h) return `${h}h ${m}m left`;
+  return m < 10 ? `${m}m ${String(s2).padStart(2, "0")}s left` : `${m}m left`;
+}
+function fmtFinish(sec) {
+  if (sec == null || sec < 60) return "";
+  const d = new Date(Date.now() + sec * 1000);
+  return ` · done around ${d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
+}
 const fmtDur = (ms) => { const s = Math.round((ms || 0) / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
 
 const sp = new Spotify();
@@ -493,7 +507,13 @@ $("#start").addEventListener("click", async () => {
     const picked = [...state.sel.entries()];
     const collections = new Array(picked.length);
     let next = 0, finished = 0, songs = 0;
-    const progress = () => (btn.textContent = `Reading from Spotify… ${finished} of ${picked.length} (${songs.toLocaleString()} songs)`);
+    const t0 = Date.now();
+    const expected = picked.reduce((a, [k, sel]) => a + (sel.all ? (state.nodes.get(k)?.total || 0) : sel.pos.size), 0);
+    const progress = () => {
+      const el = (Date.now() - t0) / 1000;
+      const left = songs > 50 && expected > songs ? ` · ${fmtLeft((expected - songs) * el / songs)}` : "";
+      btn.textContent = `Reading from Spotify… ${finished} of ${picked.length} (${songs.toLocaleString()} songs)${left}`;
+    };
     progress();
     const worker = async () => {
       while (next < picked.length) {
@@ -546,14 +566,18 @@ async function pollJob() {
   const c = s.counts || {};
   $("#barFill").style.width = `${s.percent || 0}%`;
   const labels = { idle: "Idle", running: $("#downloadMp3").checked ? "Downloading" : "Saving info", paused: "Paused", done: "Finished", cancelled: "Cancelled" };
+  const timeLeft = s.status === "running"
+    ? ` · ${s.stage ? `${s.stage} ${s.stageDone}/${s.stageTotal}: ` : ""}${fmtLeft(s.eta)}${fmtFinish(s.eta)}${s.speed ? ` · ${Math.round(s.speed).toLocaleString()} ${s.speedUnit || "songs"}/min` : ""}`
+    : "";
   $("#progText").textContent = s.total
-    ? `${labels[s.status] || s.status} · ${c.done || 0} done, ${c.failed || 0} failed, ${(c.pending || 0) + (c.matching || 0) + (c.downloading || 0) + (c.tagging || 0)} to go · ${s.total} unique songs in ${s.collections.length} collections`
+    ? `${labels[s.status] || s.status} · ${c.done || 0} done, ${c.failed || 0} failed, ${(c.pending || 0) + (c.matching || 0) + (c.downloading || 0) + (c.tagging || 0)} to go${timeLeft}`
     : "No downloads yet.";
   const active = s.active || (s.current ? [s.current] : []);
   $("#current").innerHTML = active.length && s.status !== "done"
     ? `<div class="muted small">${active.length} of ${s.parallel || active.length} slots busy</div>` +
-      active.map((a) => `<div class="slot"><b>${esc(a.stage)}</b> ${esc(a.label)}${a.stage === "Downloading" ? `<span class="pct">${a.progress || 0}%</span>` : ""}
-        <div class="mini"><div style="width:${a.stage === "Downloading" ? a.progress || 0 : a.stage === "Tagging" ? 100 : 5}%"></div></div></div>`).join("")
+      active.slice(0, 6).map((a) => `<div class="slot"><b>${esc(a.stage)}</b> ${esc(a.label)}${a.stage === "Downloading" ? `<span class="pct">${a.progress || 0}%</span>` : ""}
+        <div class="mini"><div style="width:${a.stage === "Downloading" ? a.progress || 0 : a.stage === "Tagging" ? 100 : 5}%"></div></div></div>`).join("") +
+      (active.length > 6 ? `<div class="muted small">+${active.length - 6} more working…</div>` : "")
     : "";
   $("#pause").disabled = s.status !== "running";
   $("#resume").disabled = !["paused", "cancelled"].includes(s.status);

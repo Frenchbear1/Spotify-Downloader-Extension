@@ -83,7 +83,7 @@
       <h2><span class="step">3</span> Options</h2>
       <h3>What to pull</h3>
       <div class="pulls">
-        <label class="pull"><input type="checkbox" id="downloadMp3" /><div><b>Songs (MP3)</b><small>Finds each song on YouTube and downloads it. Turn off for info only — much faster, nothing from YouTube.</small></div></label>
+        <label class="pull"><input type="checkbox" id="downloadMp3" /><div><b>Songs (MP3)</b><small>Finds each song on YouTube and downloads it. Turn off for info only: no YouTube, and you get one <code>crate-library.json</code> plus a <code>covers</code> folder instead of a folder per playlist.</small></div></label>
         <label class="pull"><input type="checkbox" id="saveSongCovers" /><div><b>Song covers</b><small>Full-size album art for every song (up to ~2000 px), saved as .jpg</small></div></label>
         <label class="pull"><input type="checkbox" id="savePlaylistCovers" /><div><b>Playlist covers</b><small>Each playlist's cover, full size</small></div></label>
         <label class="pull locked"><input type="checkbox" checked disabled /><div><b>Song info &amp; order</b><small>Always included: titles, artists, albums, lengths, dates added, and the exact order of every playlist, Liked Songs and album</small></div></label>
@@ -104,7 +104,7 @@
           <select id="parallel">
             <option value="auto">Auto (based on your CPU)</option>
             <option value="1">1</option><option value="2">2</option><option value="3">3</option>
-            <option value="4">4</option><option value="5">5</option><option value="6">6</option>
+            <option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="8">8</option><option value="10">10 (YouTube may slow you down above ~8)</option><option value="12">12</option><option value="15">15</option><option value="20">20</option>
           </select>
         </label>
         <label>Cover art

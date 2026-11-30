@@ -39,11 +39,11 @@ Extra files in `helper\` for troubleshooting: `start.bat` runs the helper with a
    - *Select everything* grabs your whole library.
 3. **Options:**
    - Save folder and MP3 quality (320 kbps or V0).
-   - **Songs at once:** *Auto* picks from your CPU (half your cores, max 4). You can also set 1–6 yourself; you can change it mid-download. Going above about 4 can make YouTube slow you down.
+   - **Songs at once:** *Auto* picks from your CPU (half your cores, max 4). You can set up to 20 yourself, even mid-download. Above about 8, YouTube may start slowing you down.
    - **Cover art:** *Highest available* grabs Spotify's original artwork (usually 1400–2000 px) instead of the 640 px version. Auto-made playlist covers (the 2×2 grids) are rebuilt from the four full-size album covers.
    - **Cover inside each MP3:** 1000 px by default, so files stay small and every player can read it. The saved `.jpg` covers are always full size.
    - Songs that appear in several playlists are hard-linked (no extra disk space) or copied.
-4. **Start downloading.** You can close the tab: the toolbar badge shows progress and you get a notification when it finishes.
+4. **Start downloading.** The progress bar shows time left, roughly when it'll be done, and songs per minute, all based on the speed you're getting right now. You can close the tab: the toolbar badge shows progress and you get a notification when it finishes.
 5. **Needs a look:** songs that failed or had an unsure match are listed with other YouTube results. Click *Use this* or paste the right YouTube link to re-download that song.
 
 ---
@@ -51,7 +51,7 @@ Extra files in `helper\` for troubleshooting: `start.bat` runs the helper with a
 ## Pick what to pull
 
 In **Options → What to pull**, turn on any mix of:
-- **Songs (MP3):** finds each song on YouTube and downloads it. Turn it off for **info only**: no YouTube, and it finishes in seconds.
+- **Songs (MP3):** finds each song on YouTube and downloads it. Turn it off for **info only**: no YouTube, and it finishes in seconds. Info only is saved as one `crate-library.json` plus a `covers` folder (`covers/songs` has each album cover once, `covers/playlists` has the playlist covers) instead of a folder per playlist. The JSON has every playlist, its Spotify folder, the exact song order, every song's details and where its cover is.
 - **Song covers:** full-size album art (up to ~2000 px) as `.jpg`.
 - **Playlist covers:** each playlist's cover, full size.
 - **Song info & order:** always included. Titles, artists, albums, lengths, dates added, and the exact order of every playlist, Liked Songs and album.
