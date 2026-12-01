@@ -22,7 +22,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 PORT = int(os.environ.get("CRATE_PORT", "8765"))
 IS_WIN = os.name == "nt"
 
@@ -426,9 +426,18 @@ def download_audio(url, out_base, quality, progress_cb):
 
 
 # --------------------------------------------------------- info-only layout ----
+RUN_KEYS = ("downloadMp3", "saveSongCovers", "savePlaylistCovers", "daBarre")
+
+
+def opt(key):
+    """A run's own choice (saved with the run), falling back to the current settings."""
+    o = JOB.options if "JOB" in globals() else {}
+    return o[key] if key in o else CONFIG.get(key, DEFAULT_CONFIG.get(key))
+
+
 def compact():
     """Info only (no MP3s): one crate-library.json + one covers folder, no per-playlist folders."""
-    return not CONFIG.get("downloadMp3", True)
+    return not opt("downloadMp3")
 
 
 def cover_file_name(url):
@@ -545,6 +554,8 @@ class Job:
         self.cursor = 0        # where to look for the next pending song
         self.eta = Eta()       # songs
         self.stage = None      # {"name", "done", "total", "eta": Eta} for batch steps (covers)
+        self.options = {}      # this run's choices: MP3s, covers, Da Barre (saved with the run)
+        self.gen = 0           # bumps when a new run replaces the old one
         self.started_at = None
         self.finished_at = None
         self._dirty = False
@@ -553,7 +564,7 @@ class Job:
     # -- persistence
     def to_dict(self):
         with self.lock:
-            return {"status": self.status, "collections": self.collections, "tracks": self.tracks,
+            return {"status": self.status, "options": self.options, "gen": self.gen, "collections": self.collections, "tracks": self.tracks,
                     "order": self.order, "startedAt": self.started_at, "finishedAt": self.finished_at}
 
     def save(self, force=False):
@@ -595,9 +606,11 @@ class Job:
                 t["state"] = "pending"
         self.rebuild_refs()
         # Pick up where we left off after a reboot
-        self.status = "running" if st == "running" else st
-        if self.status == "running":
-            log("Resuming the previous job.")
+        self.options = d.get("options", {})
+        # Never pick a run back up on our own after a restart: you choose (Resume or Clear).
+        self.status = "paused" if st == "running" else st
+        if st == "running":
+            self.event("The helper restarted in the middle of a run. Click Resume to continue it, or Clear to drop it.")
 
     def event(self, msg):
         with self.lock:
@@ -608,10 +621,17 @@ class Job:
     # -- building
     def add(self, payload):
         with self.lock:
-            if self.status in ("done", "cancelled", "idle"):
-                # start fresh, but keep the cache in _library
+            # A new run replaces whatever was there (including a paused or unfinished run).
+            # Songs already downloaded stay in _library and are reused.
+            if not payload.get("append") or self.status in ("done", "cancelled", "idle"):
                 self.collections, self.tracks, self.order = [], {}, []
+                self.events = []
                 self.started_at, self.finished_at = time.time(), None
+                self.gen += 1
+                self.options = {k: CONFIG.get(k, DEFAULT_CONFIG.get(k)) for k in RUN_KEYS}
+            for k in RUN_KEYS:
+                if k in (payload.get("options") or {}):
+                    self.options[k] = bool(payload["options"][k])
             for c in payload.get("collections", []):
                 key = c.get("key") or f"{c.get('type')}:{c.get('name')}"
                 refs = []
@@ -784,16 +804,17 @@ class Worker(threading.Thread):
     def process(self):
         JOB.eta.reset()
         self.prepare_collections()
-        if not CONFIG.get("downloadMp3", True):
+        if not opt("downloadMp3"):
             self.info_only_batch()
         n = parallel_count()
-        if CONFIG.get("downloadMp3", True):
+        if opt("downloadMp3"):
             JOB.event(f"Downloading {n} song{'s' if n > 1 else ''} at a time.")
+        gen = JOB.gen
         with ThreadPoolExecutor(max_workers=MAX_PARALLEL, thread_name_prefix="crate-dl") as pool:
             running = set()
             while True:
                 n = parallel_count()  # picks up setting changes mid-job
-                while JOB.status == "running" and len(running) < n:
+                while JOB.status == "running" and JOB.gen == gen and len(running) < n:
                     tid = self.claim()
                     if tid is None:
                         break
@@ -801,6 +822,8 @@ class Worker(threading.Thread):
                 if not running:
                     break
                 _, running = wait(running, timeout=1, return_when=FIRST_COMPLETED)
+        if JOB.gen != gen:  # a new run replaced this one while songs were finishing
+            return self.process() if JOB.status == "running" else None
         with JOB.lock:
             still_pending = any(t["state"] == "pending" for t in JOB.tracks.values())
         if JOB.status == "running" and still_pending:
@@ -827,7 +850,7 @@ class Worker(threading.Thread):
         if not small:
             for c in colls:
                 mkdirs(JOB.collection_dir(c))
-        if not CONFIG.get("savePlaylistCovers", True):
+        if not opt("savePlaylistCovers"):
             return
         out_covers = JOB.out_dir() / "covers" / "playlists"
         if small:
@@ -866,7 +889,7 @@ class Worker(threading.Thread):
             return
         small = compact()
         art = (APP_DIR / "art") if small else JOB.lib_dir() / "_art"
-        want_covers = CONFIG.get("saveSongCovers", True)
+        want_covers = opt("saveSongCovers")
         placed = {}
         if want_covers:
             urls = list({JOB.tracks[i]["albumImage"]: 1 for i in todo if JOB.tracks[i].get("albumImage")})
@@ -910,6 +933,7 @@ class Worker(threading.Thread):
 
     def do_track(self, tid):
         started_at = time.time()
+        gen = JOB.gen  # if a new run replaces this one, drop this song quietly
         t = JOB.tracks[tid]
         label = f"{(t.get('artists') or ['?'])[0]} — {t.get('name')}"
         lib = JOB.lib_dir()
@@ -917,19 +941,19 @@ class Worker(threading.Thread):
         mp3 = lib / f"{safe_name(tid)}.mp3"
         try:
             # "Info only": no YouTube, just the song's info, its place in each playlist, and its cover
-            if not CONFIG.get("downloadMp3", True) and not t.get("forceRedownload"):
+            if not opt("downloadMp3") and not t.get("forceRedownload"):
                 with JOB.lock:
                     JOB.active[tid] = {"id": tid, "label": label, "stage": "Saving info", "progress": 50}
-                if CONFIG.get("saveSongCovers", True) and t.get("albumImage"):
+                if opt("saveSongCovers") and t.get("albumImage"):
                     fetch_cover(t["albumImage"], lib / "_art")
                 t["state"] = "done"
                 t["error"] = None
-                self.link_everywhere(tid)
+                JOB.gen == gen and self.link_everywhere(tid)
                 return
             # Already downloaded in an earlier run? Re-use it.
             if exists(mp3) and t.get("match") and not t.get("forceRedownload"):
                 t["state"] = "done"
-                self.link_everywhere(tid)
+                JOB.gen == gen and self.link_everywhere(tid)
                 return
 
             cur = {"id": tid, "label": label, "stage": "Finding on YouTube", "progress": 0, "t0": time.time()}
@@ -959,6 +983,9 @@ class Worker(threading.Thread):
             cur.update(stage="Downloading", progress=0)
 
             def prog(p):
+                if JOB.gen != gen or JOB.status == "cancelled":
+                    from yt_dlp.utils import DownloadCancelled
+                    raise DownloadCancelled("run replaced or cancelled")
                 t["progress"] = p
                 cur["progress"] = p
 
@@ -977,8 +1004,10 @@ class Worker(threading.Thread):
             t["progress"] = 100
             flag = " (low confidence — check it)" if match.get("confidence") == "low" else ""
             JOB.event(f"✓ {label}{flag}")
-            self.link_everywhere(tid)
+            JOB.gen == gen and self.link_everywhere(tid)
         except Exception as e:
+            if JOB.gen != gen:
+                return
             t["state"] = "failed"
             t["error"] = str(e).splitlines()[0][:300] if str(e) else e.__class__.__name__
             JOB.event(f"✗ {label}: {t['error']}")
@@ -994,12 +1023,14 @@ class Worker(threading.Thread):
 
     def link_everywhere(self, tid):
         """Place a finished song (and its cover) into every playlist/album folder that has it."""
-        t = JOB.tracks[tid]
+        t = JOB.tracks.get(tid)
+        if not t:
+            return
         src = JOB.lib_dir() / f"{safe_name(tid)}.mp3"
         have_mp3 = exists(src)
         mode = CONFIG.get("linkMode", "hardlink")
         img = None
-        if CONFIG.get("saveSongCovers", True) and t.get("albumImage"):
+        if opt("saveSongCovers") and t.get("albumImage"):
             img = fetch_cover(t["albumImage"], JOB.lib_dir() / "_art")
         for c, ref in JOB.refs.get(tid, []):
             d = JOB.collection_dir(c)
@@ -1097,14 +1128,14 @@ class Worker(threading.Thread):
         coll = merge(lib_path, full, lambda i: i.get("key") or (i.get("type"), i.get("path")))
         crate_lib = {
             "format": "crate-library", "version": 1, "generatedBy": f"Crate {VERSION}", "updated": stamp,
-            "root": str(out), "includes": {"mp3": bool(CONFIG.get("downloadMp3", True)),
-                                           "songCovers": bool(CONFIG.get("saveSongCovers", True)),
-                                           "playlistCovers": bool(CONFIG.get("savePlaylistCovers", True))},
+            "root": str(out), "includes": {"mp3": bool(opt("downloadMp3")),
+                                           "songCovers": bool(opt("saveSongCovers")),
+                                           "playlistCovers": bool(opt("savePlaylistCovers"))},
             "collections": coll,
         }
         with open(lp(lib_path), "w", encoding="utf-8") as f:
             json.dump(crate_lib, f, indent=2, ensure_ascii=False)
-        if CONFIG.get("daBarre"):
+        if opt("daBarre"):
             try:
                 send_to_dabarre(crate_lib, lib_path)
             except Exception as e:
@@ -1146,15 +1177,15 @@ class Worker(threading.Thread):
         crate_lib = {
             "format": "crate-library", "version": 1, "layout": "single-file",
             "generatedBy": f"Crate {VERSION}", "updated": time.strftime("%Y-%m-%d %H:%M:%S"), "root": str(out),
-            "includes": {"mp3": False, "songCovers": bool(CONFIG.get("saveSongCovers", True)),
-                         "playlistCovers": bool(CONFIG.get("savePlaylistCovers", True))},
+            "includes": {"mp3": False, "songCovers": bool(opt("saveSongCovers")),
+                         "playlistCovers": bool(opt("savePlaylistCovers"))},
             "collections": coll,
         }
         tmp = Path(str(lib_path) + ".tmp")
         with open(lp(tmp), "w", encoding="utf-8") as f:
             json.dump(crate_lib, f, ensure_ascii=False, separators=(",", ":"))
         os.replace(lp(tmp), lp(lib_path))
-        if CONFIG.get("daBarre"):
+        if opt("daBarre"):
             try:
                 send_to_dabarre(crate_lib, lib_path)
             except Exception as e:
@@ -1418,11 +1449,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True})
 
         if path == "/job/clear":
-            with JOB.lock:
-                if JOB.status == "running":
-                    return self._send(409, {"error": "Pause or cancel first"})
+            # Wipe the progress area: stop anything still going, forget the last run.
+            # Files already saved stay where they are.
+            lock = JOB.lock
+            with lock:
+                gen = JOB.gen + 1
                 JOB.__init__()
-                JOB.save(force=True)
+                JOB.lock, JOB.gen = lock, gen  # keep the same lock so busy threads stay in step
+            JOB.save(force=True)
             return self._send(200, JOB.summary())
 
         if path == "/shutdown":

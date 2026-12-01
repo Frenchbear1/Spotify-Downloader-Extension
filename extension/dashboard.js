@@ -47,6 +47,10 @@ async function pollStatus() {
     const s = await helper("/status");
     state.helperOnline = true;
     $("#helperPill").textContent = `Helper running · v${s.version}`;
+    const mine = chrome.runtime.getManifest().version;
+    state.helperOutdated = s.version !== mine;
+    $("#helperOld").classList.toggle("hidden", !state.helperOutdated);
+    $("#helperOldVer").textContent = `v${s.version}, extension is v${mine}`;
     $("#helperPill").className = "pill on";
     $("#helperHelp").classList.add("hidden");
     const miss = [];
@@ -109,6 +113,34 @@ $("#stopHelper").addEventListener("click", async () => {
   try { await helper("/shutdown", {}); } catch {}
   setTimeout(pollStatus, 1200);
 });
+async function restartHelper() {
+  const b = $("#restartHelper");
+  b.disabled = true; b.textContent = "Restarting…";
+  try { await helper("/shutdown", {}); } catch {}
+  for (let i = 0; i < 20 && state.helperOnline; i++) { await new Promise((r) => setTimeout(r, 300)); await pollStatus(); }
+  const r = await launcher("start");
+  if (r.missing) alert("Couldn't start it automatically. Run setup.bat once, or start the helper yourself.");
+  else if (!r.ok) alert(r.error);
+  await pollStatus();
+  b.disabled = false; b.textContent = "Restart helper";
+}
+$("#restartHelper").addEventListener("click", restartHelper);
+
+$("#clearJob").addEventListener("click", async () => {
+  try {
+    const s = await helper("/job");
+    if (["running", "paused"].includes(s.status) &&
+        !confirm("A run is still going. Clear it? It stops now; songs already saved stay in your folder.")) return;
+    await helper("/job/clear", {});
+    lastIssuesSig = "";
+    $("#events").innerHTML = "";
+    $("#issues").innerHTML = "";
+    $("#current").innerHTML = "";
+    $("#barFill").style.width = "0%";
+    pollJob();
+  } catch (e) { alert(e.message); }
+});
+
 $("#updateTools").addEventListener("click", async () => {
   const r = await launcher("update");
   if (r.missing) return alert("Run setup.bat once first.");
@@ -494,8 +526,8 @@ function updateSummary() {
   updateStartButton();
 }
 function updateStartButton() {
-  $("#start").disabled = !state.sel.size || !state.helperOnline;
-  $("#start").title = state.helperOnline ? "" : "Start the helper first";
+  $("#start").disabled = !state.sel.size || !state.helperOnline || state.helperOutdated;
+  $("#start").title = !state.helperOnline ? "Start the helper first" : state.helperOutdated ? "Restart the helper first (it's an older version)" : "";
 }
 
 // ------------------------------------------------------------------ start ---
@@ -536,8 +568,21 @@ $("#start").addEventListener("click", async () => {
     };
     await Promise.all([worker(), worker(), worker(), worker()]);
     const ready = collections.filter(Boolean); // keep your selection's order
+    try {
+      const cur = await helper("/job");
+      const left = (cur.counts?.pending || 0) + (cur.counts?.matching || 0) + (cur.counts?.downloading || 0);
+      if (["running", "paused"].includes(cur.status) && left &&
+          !confirm(`The last run still has ${left} song${left > 1 ? "s" : ""} to go. Start this new run instead? (The old one stops; anything already saved stays.)`)) return;
+    } catch {}
     btn.textContent = "Sending to helper…";
-    await helper("/job", { collections: ready, outputDir: $("#outDir").value.trim() || undefined });
+    await helper("/job", {
+      options: {
+        downloadMp3: $("#downloadMp3").checked,
+        saveSongCovers: $("#saveSongCovers").checked,
+        savePlaylistCovers: $("#savePlaylistCovers").checked,
+        daBarre: $("#daBarre").checked,
+      },
+      collections: ready, outputDir: $("#outDir").value.trim() || undefined });
     $("#progressCard").scrollIntoView({ behavior: "smooth" });
     pollJob();
   } catch (e) {

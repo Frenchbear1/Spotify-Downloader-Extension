@@ -24,6 +24,10 @@
     </div>
     <div id="helperStarting" class="hidden"><b>Starting the helper…</b></div>
   </div>
+  <div id="helperOld" class="banner warn hidden">
+    <b>The helper running on your PC is an older version (<span id="helperOldVer"></span>)</b>, so it may ignore newer settings like turning MP3s off.
+    <button class="btn primary small" id="restartHelper">Restart helper</button>
+  </div>
   <div id="envWarn" class="banner warn hidden"></div>
 
   <main>
@@ -141,6 +145,7 @@
           <button class="btn ghost" id="resume">Resume</button>
           <button class="btn ghost" id="retry">Retry failed</button>
           <button class="btn ghost" id="cancel">Cancel</button>
+          <button class="btn ghost" id="clearJob" title="Clear the progress, activity and needs-a-look lists. Saved files stay.">Clear</button>
           <button class="btn" id="openFolder">Open folder</button>
         </div>
       </div>
